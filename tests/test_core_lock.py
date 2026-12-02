@@ -262,10 +262,25 @@ class LockedCoreBuildTests(CoreLockFixture):
         self.tag_lookup = self.patch(build_core, "source_commit", side_effect=AssertionError("lock must not re-resolve a tag"))
         self.resolution = self.patch(resolve_core, "resolve", side_effect=AssertionError("lock must not resolve dependencies again"))
         self.patch(build_core, "download", side_effect=self.download_input)
-        self.extract = self.patch(build_core, "extract")
+        self.extract = self.patch(build_core, "extract", side_effect=self.extract_input)
         self.go_directory = toolchain.toolchain_dir(self.root / ".cache", "core", self.lock["go"], "arm64")
         self.provision = self.patch(toolchain, "provision_go", return_value=self.go_directory)
         self.no_subprocess.side_effect = None
+        self.source = self.root / ".cache/source" / ("tailscale-" + COMMIT)
+        # What the upstream archive holds at each edited path, before the recipe edits it.
+        self.upstream = {edit["path"]: "package magicsock\n\n" + edit["old"] + "\nvar used = true\n"
+                         for edit in self.recipe["source_edits"]}
+
+    def extract_input(self, archive, destination):
+        if archive.name != "tailscale-" + COMMIT + ".tar.gz":
+            return
+        for path, text in self.upstream.items():
+            target = destination / ("tailscale-" + COMMIT) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+
+    def edited_sources(self):
+        return {path: (self.source / path).read_text() for path in self.upstream}
 
     def download_input(self, url, path, expected):
         self.downloads.append((url, expected))
@@ -284,7 +299,13 @@ class LockedCoreBuildTests(CoreLockFixture):
             build_core.main()
 
     def test_build_uses_exact_locked_source_and_go_without_resolving_tag(self):
+        compiled = []
+        self.no_subprocess.side_effect = lambda *args, **kwargs: compiled.append(self.edited_sources())
         self.build()
+        edited = {edit["path"]: self.upstream[edit["path"]].replace(edit["old"], edit["new"])
+                  for edit in self.recipe["source_edits"]}
+        self.assertTrue(edited)
+        self.assertEqual(compiled, [edited, edited], "both architectures must compile the edited source")
         self.tag_lookup.assert_not_called()
         self.resolution.assert_not_called()
         self.assertEqual(self.downloads[0], (self.lock["source"]["url"], self.lock["source"]["sha256"]))
@@ -299,6 +320,20 @@ class LockedCoreBuildTests(CoreLockFixture):
         self.assertEqual(metadata["dependency_lock"], self.lock)
         self.assertEqual(metadata["recipe_sha256"], resolve_core.lock_hash(self.lock))
         self.assertEqual(metadata["go_version"], "1.27.1")
+        self.assertEqual(metadata["source_edits"], self.recipe["source_edits"])
+
+    def test_upstream_change_under_a_source_edit_stops_before_toolchain_and_compiler(self):
+        path, text = next(iter(self.upstream.items()))
+        original = next(edit["old"] for edit in self.recipe["source_edits"] if edit["path"] == path)
+        for changed, count in ((text.replace(original, "// moved upstream\n"), 0), (text + original, 2)):
+            with self.subTest(count=count):
+                self.upstream[path] = changed
+                with self.assertRaisesRegex(ValueError, f"matches {count} times in {path}"):
+                    self.build()
+                self.assertEqual(self.edited_sources()[path], changed)
+        self.provision.assert_not_called()
+        self.no_subprocess.assert_not_called()
+        self.assertFalse((self.root / "build/core-build.json").exists())
 
     def test_source_requirement_or_revision_mismatch_fails_before_compiler(self):
         for changes in ({"go": "1.28.0"}, {"preferred": "1.28.0"}, {"revision": "e" * 40}):
@@ -338,6 +373,74 @@ class LockedCoreBuildTests(CoreLockFixture):
             self.build()
         self.assertFalse(self.downloads)
         self.no_subprocess.assert_not_called()
+
+
+class SourceEditTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / ("tailscale-" + COMMIT)
+        self.target = self.source / "pkg/queue.go"
+        self.target.parent.mkdir(parents=True)
+        self.target.write_text("const depth = 32\n")
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        (self.outside / "queue.go").write_text("const depth = 32\n")
+        self.edit = {"path": "pkg/queue.go", "old": "const depth = 32\n", "new": "const depth = 256\n", "note": "队列加大"}
+
+    def apply(self, *edits):
+        build_core.apply_source_edits(self.source, list(edits))
+
+    def test_edit_replaces_the_single_original_in_place(self):
+        self.apply(self.edit)
+        self.assertEqual(self.target.read_text(), "const depth = 256\n")
+
+    def test_missing_or_repeated_original_fails_without_writing(self):
+        for text, count in (("const depth = 64\n", 0), ("const depth = 32\nconst depth = 32\n", 2)):
+            self.target.write_text(text)
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, f"matches {count} times in pkg/queue.go"):
+                self.apply(self.edit)
+            self.assertEqual(self.target.read_text(), text)
+
+    def test_every_edit_is_checked_before_any_file_is_written(self):
+        other = self.source / "pkg/other.go"
+        other.write_text("const width = 8\n")
+        width = {"path": "pkg/other.go", "old": "const width = 8\n", "new": "const width = 16\n", "note": "宽度加大"}
+        # The second original is missing on disk, or only existed before the first edit.
+        for later in (dict(width, old="const width = 9\n"), dict(self.edit, new="const depth = 512\n")):
+            with self.subTest(later=later), self.assertRaisesRegex(ValueError, "matches 0 times"):
+                self.apply(self.edit, later)
+            self.assertEqual(self.target.read_text(), "const depth = 32\n")
+            self.assertEqual(other.read_text(), "const width = 8\n")
+        self.target.write_text("const depth = 32\nconst width = 8\n")
+        self.apply(self.edit, dict(width, path="pkg/queue.go"), width)
+        self.assertEqual(self.target.read_text(), "const depth = 256\nconst width = 16\n")
+        self.assertEqual(other.read_text(), "const width = 16\n")
+
+    def test_target_must_be_a_regular_file_inside_the_source(self):
+        (self.source / "pkg/link.go").symlink_to(self.outside / "queue.go")
+        (self.source / "pkg/alias.go").symlink_to("queue.go")
+        (self.source / "linked").symlink_to(self.outside, target_is_directory=True)
+        for path in ("../outside/queue.go", str(self.outside / "queue.go"), "pkg/../../outside/queue.go",
+                     "pkg/link.go", "pkg/alias.go", "linked/queue.go", "pkg", "pkg/missing.go"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "not a file in the source tree"):
+                self.apply(dict(self.edit, path=path))
+        self.assertEqual((self.outside / "queue.go").read_text(), "const depth = 32\n")
+        self.assertEqual(self.target.read_text(), "const depth = 32\n")
+
+    def test_malformed_edits_are_rejected_before_any_write(self):
+        cases = [dict(self.edit, **change) for change in (
+            {"path": ""}, {"old": ""}, {"new": ""}, {"note": ""}, {"new": self.edit["old"]},
+            {"path": 1}, {"extra": "field"})]
+        cases += [{key: value for key, value in self.edit.items() if key != "note"}, "pkg/queue.go", None]
+        for edit in cases:
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "invalid source edit"):
+                self.apply(edit)
+        for later in (dict(self.edit, note=""), dict(self.edit, path="pkg/missing.go")):
+            with self.subTest(later=later), self.assertRaises(ValueError):
+                self.apply(self.edit, later)
+        self.assertEqual(self.target.read_text(), "const depth = 32\n")
 
 
 if __name__ == "__main__":

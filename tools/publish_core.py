@@ -27,9 +27,11 @@ def core_release_notes(desc):
     updater = "ts_omit_clientupdate" in RECIPE["tags"]
     update_note = ("- 核心更新统一通过插件的签名通道进行，内置自动更新和 `tailscale update` 已禁用。\n" if updater else "")
     compatibility = ("请先安装插件 **3.1.0 或更新版本**，以迁移已有的自动更新偏好。\n\n" if updater else "")
+    edits = "".join(f"- {edit['note']}\n" for edit in RECIPE["source_edits"])
+    edit_source = "，构建信息里记录了对源码的改动" if edits else ""
     return (f"## 更新内容\n\n"
             f"- 基于 Tailscale {version} 构建 ARM32 和 ARM64 精简合并核心，构建编号为 `{build}`。\n"
-            + update_note +
+            + edits + update_note +
             "- 上游变更见 [Tailscale 更新日志](https://tailscale.com/changelog)。\n\n"
             "## 使用方式\n\n"
             + compatibility +
@@ -37,7 +39,7 @@ def core_release_notes(desc):
             f"插件安装包请从[最新发行版](https://github.com/{REPO}/releases/latest)下载。\n\n"
             "## 来源与校验\n\n"
             f"[官方源码提交](https://github.com/tailscale/tailscale/commit/{desc['source_commit']})；"
-            "签名清单、SHA-256 校验值和构建信息见附件。\n")
+            f"签名清单、SHA-256 校验值和构建信息见附件{edit_source}。\n")
 
 
 def gh(*args):

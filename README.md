@@ -67,7 +67,7 @@ Koolshare 软件中心的 Tailscale 插件<br>
 
 - 更新前校验签名、文件哈希、版本和架构；更新失败时自动恢复原核心，保留了上一核心时可以手动回退。
 - 先从 GitHub 下载，失败时自动改从镜像下载同一文件，校验规则不变。
-- 核心用 Tailscale 官方源码精简构建，不包含 Tailscale SSH、Taildrop 等功能。构建选项见[核心构建配方](tools/core_recipe.json)，更新和回退步骤见[使用指南](docs/USER-GUIDE.md#核心管理)。
+- 核心用 Tailscale 官方源码精简构建，不包含 Tailscale SSH、Taildrop 等功能。从 r3 构建起，tailscaled 往每个 DERP 区域发包的队列从 32 个包加大到 256 个包，路由器经 DERP 往外发大流量时少丢包。构建选项和源码改动见[核心构建配方](tools/core_recipe.json)，更新和回退步骤见[使用指南](docs/USER-GUIDE.md#核心管理)。
 
 ## 文档
 

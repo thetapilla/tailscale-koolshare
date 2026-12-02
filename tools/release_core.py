@@ -37,7 +37,7 @@ def validate_metadata(metadata):
     if any(metadata.get(key) != value for key, value in expected.items()):
         raise ValueError("core build metadata differs from its dependency lock")
     recipe = json.loads((ROOT / "tools/core_recipe.json").read_text())
-    if any(metadata.get(key) != recipe[key] for key in ("upx_version", "tags")):
+    if any(metadata.get(key) != recipe[key] for key in ("upx_version", "tags", "source_edits")):
         raise ValueError("core build metadata differs from the locked build recipe")
 
 

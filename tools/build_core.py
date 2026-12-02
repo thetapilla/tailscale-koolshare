@@ -5,7 +5,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
@@ -74,6 +74,37 @@ def extract(archive, dest):
         tar.extractall(dest, filter="data")
 
 
+SOURCE_EDIT_FIELDS = {"path", "old", "new", "note"}
+
+
+def apply_source_edits(source, edits):
+    """Replace recipe text in the extracted upstream tree; each original must occur exactly once.
+
+    Every edit is checked before any file is written, so a failed recipe leaves the tree untouched.
+    """
+    root, targets, edited = source.resolve(), [], {}
+    for edit in edits:
+        if (not isinstance(edit, dict) or set(edit) != SOURCE_EDIT_FIELDS
+                or not all(isinstance(edit[field], str) and edit[field] for field in SOURCE_EDIT_FIELDS)
+                or edit["old"] == edit["new"]):
+            raise ValueError("invalid source edit in the core recipe")
+        relative = PurePosixPath(edit["path"])
+        target = source.joinpath(*relative.parts)
+        if (relative.is_absolute() or ".." in relative.parts or target.is_symlink()
+                or not target.resolve().is_relative_to(root) or not target.is_file()):
+            raise ValueError("source edit target is not a file in the source tree: " + edit["path"])
+        targets.append((target, edit))
+    for target, edit in targets:
+        data = edited[target] if target in edited else target.read_bytes()
+        old = edit["old"].encode()
+        count = data.count(old)
+        if count != 1:
+            raise ValueError(f'source edit matches {count} times in {edit["path"]}; update the recipe for this upstream source')
+        edited[target] = data.replace(old, edit["new"].encode())
+    for target, data in edited.items():
+        target.write_bytes(data)
+
+
 def recipe_hash():
     digest = hashlib.sha256()
     for name in ("core_recipe.json", "build_core.py", "container_build.py", "resolve_core.py", "toolchain.py"):
@@ -117,6 +148,7 @@ def main():
     if source.exists():
         shutil.rmtree(source)
     extract(source_archive, cache / "source")
+    apply_source_edits(source, RECIPE["source_edits"])
     go_dir = provision_go(lock["go"], host, cache, "core", download, extract)
     upx_version = RECIPE["upx_version"]
     filename = f"upx-{upx_version}-{host}_linux.tar.xz"
@@ -129,7 +161,7 @@ def main():
     metadata = {"schema": 2, "version": version, "build": lock["build"], "source_commit": commit,
                 "source_sha256": lock["source"]["sha256"], "recipe_sha256": lock_hash(lock),
                 "recipe_source_sha256": lock["recipe_source_sha256"], "go_version": lock["go"]["version"],
-                "upx_version": upx_version, "tags": RECIPE["tags"], "host_arch": host,
+                "upx_version": upx_version, "tags": RECIPE["tags"], "source_edits": RECIPE["source_edits"], "host_arch": host,
                 "source_date_epoch": 0, "dependency_lock": lock}
     (build / "core-lock.json").write_text(json.dumps(lock, sort_keys=True, indent=2) + "\n")
     (build / "core-build.json").write_text(json.dumps(metadata, sort_keys=True, indent=2) + "\n")

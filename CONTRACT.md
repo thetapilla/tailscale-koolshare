@@ -6,7 +6,7 @@
 | --- | --- |
 | 插件版本 | [VERSION](VERSION) |
 | 预装核心的版本 | [tools/bundled_core.json](tools/bundled_core.json) |
-| 核心的编译选项 | [tools/core_recipe.json](tools/core_recipe.json) |
+| 核心的编译选项和对官方源码的改动 | [tools/core_recipe.json](tools/core_recipe.json) |
 | 核心的精确源码和工具链 | 对应核心发布的依赖锁 |
 
 ## 组件与运行环境
@@ -383,7 +383,7 @@ payload 包含：
 - `version`、`build`、`source_commit`、`recipe_sha256`，以及 RFC 3339 格式的 `created_at`。
 - `artifacts.arm` 和 `artifacts.arm64`，各自包含 `url`、`size`、`sha256`、`unpacked_size` 和 `binary_sha256`。
 
-使用依赖锁的构建，把完整的源码与工具链锁的哈希写入 `recipe_sha256`，锁本身随 `build-metadata.json` 发布。锁包含源码归档和官方 Go 归档的 SHA-256，以及静态构建配方的哈希。签名前核对锁、总体元数据、每种架构的构建记录和实际文件；重用已发布的锁时，先验证签名描述符，防止未经认证的元数据改变重建的输入。
+使用依赖锁的构建，把完整的源码与工具链锁的哈希写入 `recipe_sha256`，锁本身随 `build-metadata.json` 发布。锁包含源码归档和官方 Go 归档的 SHA-256，以及静态构建配方的哈希。配方里对官方源码的改动（`source_edits`）计入这个哈希，也完整写进 `build-metadata.json`。签名前核对锁、总体元数据、每种架构的构建记录和实际文件；重用已发布的锁时，先验证签名描述符，防止未经认证的元数据改变重建的输入。
 
 验证后的描述符把所选架构的 artifact 与 `version`、`build`、`arch`、`source_commit`、`recipe_sha256` 合在一起。核心文件的 URL 格式为：
 
@@ -396,6 +396,8 @@ https://github.com/thetapilla/tailscale-koolshare/releases/download/core-v<VERSI
 带版本的核心 Release 及其资源保持不可变，`core-stable` 只承载可以更新的签名清单。稳定源检查拒绝版本或构建号倒退；用户在本地显式回退另行处理。
 
 核心配方包含 `ts_omit_clientupdate`，在编译期去掉内置的更新入口。版本发现和核心替换都由插件的签名通道负责。
+
+从 r3 起，配方把 `wgengine/magicsock/derp.go` 里的 `derpWriteQueueDepth` 从 32 改为 256：tailscaled 往每个 DERP 区域发包的队列最多放 256 个包，满了照旧丢掉最旧的包。
 
 ## 下载镜像
 

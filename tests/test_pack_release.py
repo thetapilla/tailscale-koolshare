@@ -262,6 +262,36 @@ class ReleasePublicationTests(unittest.TestCase):
             publish_core.verify_manifest(b"x" * 65537)
         self.verified_mock.assert_not_called()
 
+    def test_published_notes_describe_each_recipe_source_edit(self):
+        publish_core.main()
+        create = self.gh_mock.call_args_list[0].args
+        notes = Path(create[create.index("--notes-file") + 1]).read_text()
+        self.assertTrue(publish_core.RECIPE["source_edits"])
+        for edit in publish_core.RECIPE["source_edits"]:
+            self.assertIn("- " + edit["note"] + "\n", notes)
+
+
+class CoreReleaseNotesTests(unittest.TestCase):
+    desc = {"version": "1.104.7", "build": "r3", "source_commit": "a" * 40}
+    build_line = "- 基于 Tailscale 1.104.7 构建 ARM32 和 ARM64 精简合并核心，构建编号为 `r3`。\n"
+
+    def notes(self, edits):
+        with mock.patch.dict(publish_core.RECIPE, source_edits=edits):
+            return publish_core.core_release_notes(self.desc)
+
+    def test_each_source_edit_is_listed_after_the_build_line(self):
+        edits = [{"path": "a.go", "old": "a\n", "new": "b\n", "note": "第一处改动。"},
+                 {"path": "b.go", "old": "a\n", "new": "b\n", "note": "第二处改动。"}]
+        notes = self.notes(edits)
+        self.assertIn(self.build_line + "- 第一处改动。\n- 第二处改动。\n", notes)
+        self.assertIn("签名清单、SHA-256 校验值和构建信息见附件，构建信息里记录了对源码的改动。\n", notes)
+
+    def test_notes_without_source_edits_keep_the_plain_source_line(self):
+        notes = self.notes([])
+        self.assertIn(self.build_line + "- 核心更新统一通过插件的签名通道进行", notes)
+        self.assertIn("签名清单、SHA-256 校验值和构建信息见附件。\n", notes)
+        self.assertNotIn("对源码的改动", notes)
+
 
 class StableCheckTests(unittest.TestCase):
     def setUp(self):

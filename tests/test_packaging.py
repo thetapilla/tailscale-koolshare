@@ -73,6 +73,13 @@ class PackagingTests(unittest.TestCase):
     def test_core_keeps_app_connector_and_peerapi_dns_support(self):
         self.assertTrue({"ts_omit_appconnectors", "ts_omit_dns"}.isdisjoint(RECIPE["tags"]))
 
+    def test_core_holds_up_to_256_packets_per_derp_region(self):
+        # Upstream queues 32 packets per DERP region and drops the oldest when
+        # full; bursts from a router sending through DERP overflow that.
+        edits = [edit for edit in RECIPE["source_edits"] if edit["path"] == "wgengine/magicsock/derp.go"]
+        self.assertEqual([(edit["old"], edit["new"]) for edit in edits],
+                         [("const derpWriteQueueDepth = 32\n", "const derpWriteQueueDepth = 256\n")])
+
     def test_seven_packages_architecture_selection_matches_universal(self):
         self.assertEqual(len(self.packages()), 7)
         self.assertEqual(PLATFORMS["hnd64"], "arm64")
@@ -255,7 +262,8 @@ class CoreReleaseProvenanceTests(unittest.TestCase):
                          "source_sha256": lock["source"]["sha256"],
                          "go_version": version, "recipe_source_sha256": lock["recipe_source_sha256"],
                          "recipe_sha256": lock_hash(lock), "dependency_lock": lock,
-                         "upx_version": RECIPE["upx_version"], "tags": list(RECIPE["tags"])}
+                         "upx_version": RECIPE["upx_version"], "tags": list(RECIPE["tags"]),
+                         "source_edits": copy.deepcopy(RECIPE["source_edits"])}
         for arch in ("arm", "arm64"):
             core = self.root / "build/cores" / arch
             core.mkdir(parents=True)
@@ -311,11 +319,17 @@ class CoreReleaseProvenanceTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "differs from its dependency lock"):
                 validated_core(self.root, "arm", metadata)
 
-    def test_metadata_must_describe_the_locked_compressor_and_tags(self):
-        for field, value in (("upx_version", "4.2.0"), ("tags", [])):
+    def test_metadata_must_describe_the_locked_compressor_tags_and_source_edits(self):
+        changed_edit = [dict(edit, new=edit["old"] + "// changed\n") for edit in RECIPE["source_edits"]]
+        for field, value in (("upx_version", "4.2.0"), ("tags", []), ("source_edits", []),
+                             ("source_edits", changed_edit), ("source_edits", None)):
             metadata = dict(self.metadata, **{field: value})
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "locked build recipe"):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "locked build recipe"):
                 validated_core(self.root, "arm", metadata)
+        metadata = dict(self.metadata)
+        del metadata["source_edits"]
+        with self.assertRaisesRegex(ValueError, "locked build recipe"):
+            validated_core(self.root, "arm", metadata)
 
     def test_stale_recipe_source_is_rejected_even_with_recomputed_lock_hash(self):
         metadata = copy.deepcopy(self.metadata)
