@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the seven installation archives from one verified set of inputs."""
 import argparse
+import concurrent.futures
 import json
 from pathlib import Path
 import re
@@ -72,8 +73,7 @@ def build_packages(root, out, public_key=None, helper=None):
     if any(descriptors["arm"][key] != descriptors["arm64"][key]
            for key in ("version", "build", "source_commit", "recipe_sha256")):
         raise ValueError("architecture payloads use different source recipes")
-    result = []
-    for platform in ("universal", *PLATFORMS):
+    def package(platform):
         stage = root / "build/packages" / platform / MODULE
         if stage.exists():
             shutil.rmtree(stage)
@@ -107,7 +107,12 @@ def build_packages(root, out, public_key=None, helper=None):
         (stage / "manifest.sha256").chmod(0o644)
         archive = out / f"{MODULE}_{version}_{platform}.tar.gz"
         archive_tree(stage, archive)
-        result.append(archive)
+        return archive
+
+    # Each package has its own staging directory and archive. Compression
+    # releases the GIL, so threads keep every CPU busy.
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        result = list(pool.map(package, ("universal", *PLATFORMS)))
     (out / "SHA256SUMS").write_text("".join(f"{sha256(path)}  {path.name}\n" for path in result))
     return result
 

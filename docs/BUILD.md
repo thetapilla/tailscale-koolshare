@@ -48,11 +48,13 @@ SHA256SUMS
 
 ```sh
 python3 tools/test_helper.py
-python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 tools/run_tests.py
 node tests/test_ui.js
 python3 tools/test_busybox.py
 python3 tools/smoke_install.py --lifecycle
 ```
+
+单元测试和 BusyBox 测试默认用满所有 CPU，用法见[测试指南](TESTING.md#自动化检查)。
 
 两种架构的安装冒烟测试使用正式安装包，在临时容器中检查安装和 userspace 服务的生命周期。已签名核心之间的更新与回退由 `smoke_core_update.py` 验证，输入准备见[真实核心更新事务](TESTING.md#真实核心更新事务)。这些测试都不需要加入 Tailnet；固件 TUN、防火墙和真实流量的验证方法见[设备与固件验证](TESTING.md#设备与固件验证)。
 
@@ -109,6 +111,9 @@ python3 tools/release_core.py --key .secrets/release.key
 [core-release.yml](../.github/workflows/core-release.yml) 每天读取官方稳定源，也可以手动指定稳定版本运行：
 
 - 检查任务验证当前的签名稳定源。
+- 构建任务只编译两种核心、辅助程序和冒烟测试用的状态生成器，产物交给后面的任务。
+- 冒烟测试在原生 ARM 跑机上按架构分成两个任务。32 位核心先试着原生运行，跑机不能执行 32 位 ARM 程序时才改用 QEMU。
+- 固定工具链的辅助程序测试和整套 [Plugin checks](../.github/workflows/test.yml) 与构建同时进行；发布任务等以上全部通过后才运行。
 - 构建和测试任务只有仓库读权限，接触不到签名密钥。
 - 只有发布任务有写权限，从 `core-release` 环境的 `TSKS_SIGNING_KEY` secret 读取密钥。
 

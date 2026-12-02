@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the verifier/helper with a toolchain selected from its own source."""
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -116,7 +117,11 @@ def inside(host, native_os, native_arch):
     lock = validate_helper_lock(json.loads(Path("/out/helper-toolchain.json").read_text()), root)
     go = str(toolchain_dir("/cache", "helper", lock, host) / "go/bin/go")
     upx = str(upx_dir("/cache", host, recipe) / f'upx-{recipe["upx_version"]}-{host}_linux/upx')
-    for system, arch in (("linux", "arm"), ("linux", "arm64"), (native_os, native_arch)):
+    # On a Linux host the native target may repeat an ARM one; build it once.
+    targets = list(dict.fromkeys((("linux", "arm"), ("linux", "arm64"), (native_os, native_arch))))
+
+    def build_one(target):
+        system, arch = target
         native = (system, arch) == (native_os, native_arch) and system != "linux"
         output = Path("/out/tsks-helper") if native else Path("/out/helpers") / arch / "tsks-helper"
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -130,6 +135,10 @@ def inside(host, native_os, native_arch):
             subprocess.run([upx, "--test", str(output)], check=True)
         output.chmod(0o755)
         print(f"{output}: {output.stat().st_size} bytes", flush=True)
+
+    # Each target has its own output path and Go cache directory.
+    with concurrent.futures.ThreadPoolExecutor(len(targets)) as pool:
+        list(pool.map(build_one, targets))
     if native_os == "linux":
         shutil.copyfile(Path("/out/helpers") / native_arch / "tsks-helper", "/out/tsks-helper")
         Path("/out/tsks-helper").chmod(0o755)

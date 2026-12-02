@@ -70,6 +70,9 @@ for name in dbus nvram uname df iptables ip6tables iptables-save ip6tables-save 
 done
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# tools/smoke_install.py runs each part of a platform's cases in a container of
+# its own, named by TSKS_SMOKE_PART; without it every part runs here in turn.
+runs() { [ "${TSKS_SMOKE_PART:-all}" = all ] || [ "$TSKS_SMOKE_PART" = "$1" ]; }
 snapshot() {
     # Include all installed bytes, modes and link targets, excluding timestamps.
     # Paths come from the generated release, not a user-controlled filesystem.
@@ -257,6 +260,7 @@ old_core() {
 # plugin is enabled; switching from the marketplace plugin's 32-bit core.
 hnd64_cases() {
     root=$base/hnd64
+    runs packages || return 0
     case_root=$root/hnd64
     prepare "$case_root" hnd64
     install "$case_root" hnd64
@@ -278,7 +282,10 @@ hnd64_cases() {
     snapshot "$case_root/dbus" >"$case_root/installed.config"
     cmp "$root/hnd64/installed.tree" "$case_root/installed.tree" || fail 'universal package changed the 64-bit installation'
     cmp "$root/hnd64/installed.config" "$case_root/installed.config" || fail 'universal package changed the 64-bit configuration'
-
+    printf 'PASS hnd64 (arm64): install, reinstall, universal keeps 64-bit\n'
+}
+hnd64_switch() {
+    root=$base/hnd64
     case_root=$root/switch
     prepare "$case_root" hnd64
     old_core "$case_root"
@@ -298,7 +305,10 @@ hnd64_cases() {
         [ ! -e "$case_root/koolshare/tailscale/$name" ] && [ ! -L "$case_root/koolshare/tailscale/$name" ] || fail "switch kept $name"
     done
     grep -q '已删除 1 个 32 位核心' "$case_root/install.log" || { cat "$case_root/install.log"; fail 'switch report'; }
-
+    printf 'PASS hnd64 (arm64): switch from 32-bit refused while enabled, switch when stopped\n'
+}
+hnd64_legacy() {
+    root=$base/hnd64
     case_root=$root/legacy32
     prepare "$case_root" hnd64
     mkdir -p "$case_root/old" "$case_root/koolshare/bin"
@@ -310,7 +320,17 @@ hnd64_cases() {
     install "$case_root" 'hnd64 over the marketplace 32-bit core'
     validate "$case_root"
     [ ! -e "$case_root/koolshare/bin/tailscale.combined" ] || fail 'marketplace 32-bit core kept'
-    printf 'PASS hnd64 (arm64): install, reinstall, universal keeps 64-bit, switch from 32-bit refused while enabled, switch when stopped, switch from the marketplace core\n'
+    printf 'PASS hnd64 (arm64): switch from the marketplace core\n'
+}
+# The lifecycle needs an installed package; a container running only the
+# lifecycle installs it first.
+lifecycle_on() {
+    if [ ! -d "$1" ]; then
+        prepare "$1" "$2"
+        install "$1" "$2"
+        validate "$1"
+    fi
+    lifecycle "$1"
 }
 
 for platform do
@@ -321,47 +341,56 @@ for platform do
     if [ "$platform" = hnd64 ]; then
         [ "$mode" != missing-od ] || continue
         hnd64_cases
-        if [ "${TSKS_SMOKE_LIFECYCLE:-0}" = 1 ]; then
-            lifecycle "$base/hnd64/hnd64"
+        if runs switch; then hnd64_switch; fi
+        if runs legacy; then hnd64_legacy; fi
+        if [ "${TSKS_SMOKE_LIFECYCLE:-0}" = 1 ] && runs lifecycle; then
+            lifecycle_on "$base/hnd64/hnd64" hnd64
             TSKS_SMOKE_LIFECYCLE=0
         fi
         rm -rf "$base/hnd64"
         continue
     fi
-    for package in universal "$platform"; do
-        case_root=$base/$platform/$package
-        prepare "$case_root" "$package"
-        install "$case_root" "$package"
-        [ "$mode" != missing-od ] || continue
-        validate "$case_root"
-        snapshot "$case_root/koolshare" >"$case_root/installed.tree"
-        snapshot "$case_root/dbus" >"$case_root/installed.config"
-        # Exercise preservation of an installed core and identity on reinstallation.
-        install "$case_root" "$package (reinstall)"
-        validate "$case_root"
-        snapshot "$case_root/koolshare" >"$case_root/reinstalled.tree"
-        snapshot "$case_root/dbus" >"$case_root/reinstalled.config"
-        cmp "$case_root/installed.tree" "$case_root/reinstalled.tree" || fail 'reinstall changed installed files'
-        cmp "$case_root/installed.config" "$case_root/reinstalled.config" || fail 'reinstall changed configuration'
-    done
+    if runs packages; then
+        for package in universal "$platform"; do
+            case_root=$base/$platform/$package
+            prepare "$case_root" "$package"
+            install "$case_root" "$package"
+            [ "$mode" != missing-od ] || continue
+            validate "$case_root"
+            snapshot "$case_root/koolshare" >"$case_root/installed.tree"
+            snapshot "$case_root/dbus" >"$case_root/installed.config"
+            # Exercise preservation of an installed core and identity on reinstallation.
+            install "$case_root" "$package (reinstall)"
+            validate "$case_root"
+            snapshot "$case_root/koolshare" >"$case_root/reinstalled.tree"
+            snapshot "$case_root/dbus" >"$case_root/reinstalled.config"
+            cmp "$case_root/installed.tree" "$case_root/reinstalled.tree" || fail 'reinstall changed installed files'
+            cmp "$case_root/installed.config" "$case_root/reinstalled.config" || fail 'reinstall changed configuration'
+        done
+        if [ "$mode" != missing-od ]; then
+            cmp "$base/$platform/universal/installed.tree" "$base/$platform/$platform/installed.tree" || fail 'universal and standalone installations differ'
+            cmp "$base/$platform/universal/installed.config" "$base/$platform/$platform/installed.config" || fail 'universal and standalone configurations differ'
+            printf 'PASS %s (%s): actual payload install, reinstall, identity, modes and universal/standalone equivalence\n' "$platform" "$arch"
+        fi
+    fi
     if [ "$mode" != missing-od ]; then
-        cmp "$base/$platform/universal/installed.tree" "$base/$platform/$platform/installed.tree" || fail 'universal and standalone installations differ'
-        cmp "$base/$platform/universal/installed.config" "$base/$platform/$platform/installed.config" || fail 'universal and standalone configurations differ'
-        # Import an actual combined core using the legacy on-disk layout.
-        # A stopped, disabled daemon avoids simulated process/TUN behavior.
-        case_root=$base/$platform/legacy
-        prepare "$case_root" "$platform"
-        mkdir -p "$case_root/koolshare/bin"
-        cp -p "$case_root/package/$module/payload/$arch/tailscale.combined" "$case_root/koolshare/bin/tailscale.combined"
-        ln -s tailscale.combined "$case_root/koolshare/bin/tailscale"
-        ln -s tailscale.combined "$case_root/koolshare/bin/tailscaled"
-        printf '2.0.0' >"$case_root/dbus/tailscale_version"
-        install "$case_root" "$platform (legacy migration)"
-        validate "$case_root"
-        [ "$("$case_root/koolshare/bin/tsks-helper" json-get "$case_root/koolshare/tailscale/current/descriptor.json" origin)" = legacy ] || fail 'legacy core was replaced'
-        [ ! -e "$case_root/koolshare/bin/tailscale.combined" ] || fail 'legacy combined file was not migrated'
-        printf 'PASS %s (%s): actual payload install, reinstall, legacy migration, identity, modes and universal/standalone equivalence\n' "$platform" "$arch"
-        if [ "$platform" = hnd ] && [ -f "/archives/${module}_${version}_hnd64.tar.gz" ]; then
+        if runs legacy; then
+            # Import an actual combined core using the legacy on-disk layout.
+            # A stopped, disabled daemon avoids simulated process/TUN behavior.
+            case_root=$base/$platform/legacy
+            prepare "$case_root" "$platform"
+            mkdir -p "$case_root/koolshare/bin"
+            cp -p "$case_root/package/$module/payload/$arch/tailscale.combined" "$case_root/koolshare/bin/tailscale.combined"
+            ln -s tailscale.combined "$case_root/koolshare/bin/tailscale"
+            ln -s tailscale.combined "$case_root/koolshare/bin/tailscaled"
+            printf '2.0.0' >"$case_root/dbus/tailscale_version"
+            install "$case_root" "$platform (legacy migration)"
+            validate "$case_root"
+            [ "$("$case_root/koolshare/bin/tsks-helper" json-get "$case_root/koolshare/tailscale/current/descriptor.json" origin)" = legacy ] || fail 'legacy core was replaced'
+            [ ! -e "$case_root/koolshare/bin/tailscale.combined" ] || fail 'legacy combined file was not migrated'
+            printf 'PASS %s (%s): legacy migration\n' "$platform" "$arch"
+        fi
+        if [ "$platform" = hnd ] && [ -f "/archives/${module}_${version}_hnd64.tar.gz" ] && runs refused; then
             # Refused before any packaged program runs on a 32-bit kernel.
             # A host that runs 32-bit programs natively may still report
             # aarch64 here; the kernel under test is the one uname reports.
@@ -373,8 +402,8 @@ for platform do
             [ ! -e "$case_root/koolshare/tailscale" ] || fail 'refused install created plugin data'
             printf 'PASS hnd64 refused on a 32-bit kernel (%s)\n' "$arch"
         fi
-        if [ "${TSKS_SMOKE_LIFECYCLE:-0}" = 1 ]; then
-            lifecycle "$base/$platform/universal"
+        if [ "${TSKS_SMOKE_LIFECYCLE:-0}" = 1 ] && runs lifecycle; then
+            lifecycle_on "$base/$platform/universal" universal
             # One actual lifecycle run for each CPU architecture is enough;
             # platform mapping is covered separately for every package pair.
             TSKS_SMOKE_LIFECYCLE=0

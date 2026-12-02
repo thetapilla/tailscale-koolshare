@@ -14,6 +14,7 @@ import subprocess
 import uuid
 
 from artifact_utils import MODULE
+from concurrency import run_all, run_prefixed
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818"
@@ -38,26 +39,45 @@ def main():
         archive = dist / f"{MODULE}_{version}_{name}.tar.gz"
         if not archive.is_file():
             parser.error(f"missing release archive: {archive}")
-    for arch in ("arm64", "arm"):
-        names = [name for name in selected if PLATFORMS[name] == arch]
-        if not names:
-            continue
+    def smoke(package, arch, part):
         platform = "linux/arm/v7" if arch == "arm" else "linux/arm64"
         name = "tsks-install-smoke-" + uuid.uuid4().hex[:12]
         try:
-            subprocess.run([
+            run_prefixed(f"{package} {part}", [
                 "docker", "run", "--rm", "--name", name, "--platform", platform, "--network=none", "--read-only",
                 "--tmpfs", "/tmp:rw,exec,nosuid,size=384m", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "--mount", f"type=bind,src={dist},dst=/archives,readonly",
                 "--mount", f"type=bind,src={ROOT / 'tools/smoke_install.sh'},dst=/smoke.sh,readonly",
-                "-e", "TSKS_SMOKE_LIFECYCLE=" + str(int(args.lifecycle)),
+                "-e", "TSKS_SMOKE_PART=" + part,
+                "-e", "TSKS_SMOKE_LIFECYCLE=" + str(int(part == "lifecycle")),
                 IMAGE, "sh", "/smoke.sh", version, arch,
-                "missing-od" if args.expect_missing_od else "install", *names,
-            ], check=True, timeout=600)
+                "missing-od" if args.expect_missing_od else "install", package,
+            ], timeout=600)
         finally:
             # A timed-out Docker client does not reliably remove its container.
             subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=20)
+
+    # Each container runs the cases sequentially, so every independent part of
+    # a package's cases gets a container of its own and they all run at once
+    # (see TSKS_SMOKE_PART in tools/smoke_install.sh). One lifecycle run per
+    # CPU architecture is enough: it goes to the first selected package of
+    # that architecture.
+    jobs, lifecycle_arches = [], set()
+    for package in selected:
+        arch = PLATFORMS[package]
+        if args.expect_missing_od:
+            parts = [] if package == "hnd64" else ["packages"]
+        elif package == "hnd64":
+            parts = ["packages", "switch", "legacy"]
+        else:
+            parts = ["packages", "legacy", *(["refused"] if package == "hnd" else [])]
+        if args.lifecycle and arch not in lifecycle_arches:
+            lifecycle_arches.add(arch)
+            parts.append("lifecycle")
+        jobs += [(f"{package} {part}", lambda package=package, arch=arch, part=part: smoke(package, arch, part))
+                 for part in parts]
+    run_all(jobs)
 
 
 if __name__ == "__main__":

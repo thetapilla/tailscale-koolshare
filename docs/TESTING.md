@@ -8,13 +8,19 @@
 
 | 命令 | 验证范围 |
 | --- | --- |
-| `python3 -m unittest discover -s tests -p 'test_*.py' -v` | 后台生命周期、配置和防火墙；安装迁移；更新事务；打包与发布逻辑 |
+| `python3 tools/run_tests.py` | 后台生命周期、配置和防火墙；安装迁移；更新事务；打包与发布逻辑 |
 | `node tests/test_ui.js` | 配置草稿与统一应用、生命周期进度、失败恢复、异步请求、超时、任务关联、轮询及文本渲染 |
 | `python3 tools/test_helper.py` | Linux 上的签名与哈希、归档路径和文件类型、架构、LocalAPI、超时、原子链接及日志脱敏 |
 | `python3 tools/test_busybox.py` | BusyBox 1.25.1 ash 的脚本语法，以及后台、安装、核心更新的回归测试；安装测试使用受限的 applet 命令目录 |
-| `python3 tools/smoke_core.py` | 两种目标架构的真实压缩程序、daemon、辅助程序及 LocalAPI 冒烟测试 |
+| `python3 tools/smoke_core.py` | 两种目标架构的真实压缩程序、daemon、辅助程序及 LocalAPI 冒烟测试，两种架构同时跑 |
 | `python3 tools/smoke_core_update.py --previous-release /path/to/previous-release` | 两种架构的已签名真实核心之间：服务启用时更新、手动回退、停用时更新及之后的启动 |
-| `python3 tools/smoke_install.py --lifecycle` | 七份正式安装包的安装、重装、迁移及平台一致性；`_hnd64` 在 32 位内核上被拒绝、通用包沿用已装的 64 位核心、换架构；真实 ARM 核心、辅助程序、签名、userspace 服务启动与页面任务写入 |
+| `python3 tools/smoke_install.py --lifecycle` | 七份正式安装包的安装、重装、迁移及平台一致性；`_hnd64` 在 32 位内核上被拒绝、通用包沿用已装的 64 位核心、换架构；真实 ARM 核心、辅助程序、签名、userspace 服务启动与页面任务写入。每个安装包的各部分（安装与重装、原版迁移、拒绝安装、换架构、生命周期）各用一个容器，同时跑；生命周期每种架构只跑一次 |
+
+`run_tests.py` 把每个测试放进单独的进程，默认用满所有 CPU，按上次记下的耗时（`.cache/test-durations.json`）先跑慢的；输出先缓存，测试失败时随失败信息一起打印。某个测试让所在进程意外退出时，没跑完的测试会各自换一个新进程重跑，并指出是哪个测试导致的。可以列出要跑的模块、类或方法，用 `-j N` 指定进程数，用 `--shard K/N` 只跑排序后每 N 个里的第 K 个。`test_busybox.py` 在容器里用同一个运行器，也接受 `--shard K/N` 和 `-j N`；编好的 BusyBox 留在 `build/busybox-1.25.1/`，只在它不存在或者编译用的容器镜像变了时才重新编译，本地没有源码才下载；同时运行的几个分片只编译一次。
+
+### 持续集成
+
+[Plugin checks](../.github/workflows/test.yml) 在每次推送和拉取请求时运行，所有任务同时进行：辅助程序的 Go 测试、页面测试和脚本语法检查在一个任务里；单元测试分 6 片；BusyBox 测试分 6 片，在原生 ARM 跑机上运行，编好的 BusyBox 按测试脚本的内容和编译用的容器镜像缓存。核心发布工作流直接调用这套检查，见[核心发布与稳定源](BUILD.md#核心发布与稳定源)。
 
 ### 回归测试覆盖的场景
 
@@ -62,7 +68,7 @@ python3 tools/smoke_core_update.py \
   --candidate-release build/core-release
 ```
 
-默认依次测试 ARM64 和 ARM32，也可以用 `--arch arm` 或 `--arch arm64` 单独运行。测试容器没有外部网络，根文件系统只读，可写状态放在临时内存目录；输入的核心和源码都以只读方式挂载。辅助程序实际验证签名并解包，用原有的更新事务函数、真实的 combined 核心和 LocalAPI 执行以下路径：
+默认同时测试 ARM64 和 ARM32，也可以用 `--arch arm` 或 `--arch arm64` 单独运行。测试容器没有外部网络，根文件系统只读，可写状态放在临时内存目录；输入的核心和源码都以只读方式挂载。辅助程序实际验证签名并解包，用原有的更新事务函数、真实的 combined 核心和 LocalAPI 执行以下路径：
 
 - 服务启用时切换到新核心，核对实际的短版本和带构建后缀的完整版本，并确认运行意图和临时生成的机器身份保留下来。
 - 服务启用时手动回退，验证上一核心能够启动并通过自检。

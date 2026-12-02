@@ -135,6 +135,17 @@ elif name=='tsks-helper':
             print(json.dumps({'ok':True,'want_running_set':True,'login_requested':value.get('backend_state')=='NeedsLogin'}))
         sys.exit(result)
     elif args[0]=='timeout':
+        # The wrapped command is usually another fixture: run it in this
+        # process rather than paying for a second interpreter on every call.
+        # Only a path that the kernel would execute as this very file
+        # qualifies; anything else still runs as a real child process.
+        target=args[2] if '/' in args[2] else next((os.path.join(d,args[2]) for d in os.environ['PATH'].split(os.pathsep) if os.access(os.path.join(d,args[2]),os.X_OK)),None)
+        try:same=target is not None and os.access(target,os.X_OK) and os.path.samefile(target,__file__)
+        except OSError:same=False
+        if same:
+            sys.argv=[target,*args[3:]]
+            exec(compile(Path(target).read_text(),target,'exec'),{'__name__':'__main__','__file__':target})
+            sys.exit(0)
         import subprocess
         sys.exit(subprocess.run(args[2:]).returncode)
     elif args[0]=='version':print('1.102.4')
@@ -330,7 +341,7 @@ class BackendTests(unittest.TestCase):
         (self.ks / "tailscale/current").mkdir(parents=True)
         shutil.copytree(ROOT / "plugin/scripts", self.ks / "scripts")
         self.command = self.mock / "mock-command"
-        self.command.write_text(MOCK.replace("#!/usr/bin/env python3", "#!" + sys.executable))
+        self.command.write_text(MOCK.replace("#!/usr/bin/env python3", "#!" + sys.executable + " -S"))
         self.command.chmod(0o755)
         for name in ("dbus", "nvram", "flock", "curl", "cru", "iptables", "ip6tables", "iptables-save", "ip6tables-save", "ip"):
             (self.mock / name).symlink_to(self.command)
@@ -720,9 +731,20 @@ class BackendTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(self.read("reply.json"), {"accepted": False, "error": "busy"})
             # Nothing retries the firmware's WAN event, so it must not be dropped.
+            def lock_attempts():
+                # Every call is logged before it runs; skip a line still being written.
+                lines = (self.mock / "calls.jsonl").read_text().splitlines(keepends=True)
+                return sum(line.endswith("\n") and json.loads(line)[0] == "flock" for line in lines)
+            before = lock_attempts()
             waiter = subprocess.Popen([SHELL, "-c", start], env=self.env, text=True,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            time.sleep(1.5)
+            # A second attempt means the first one found the lock busy and the
+            # waiter slept, however long the shell took to start.
+            deadline = time.monotonic() + 20
+            while lock_attempts() < before + 2:
+                self.assertIsNone(waiter.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
             self.assertIsNone(waiter.poll())
             self.assertFalse((self.run / "started").exists())
             holder.communicate("done\n", timeout=5)

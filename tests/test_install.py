@@ -96,6 +96,17 @@ elif name=='tsks-helper':
         if not value:sys.exit(1)
         print(value)
     elif args[0]=='timeout':
+        # The wrapped command is usually another fixture: run it in this
+        # process rather than paying for a second interpreter on every call.
+        # Only a path that the kernel would execute as this very file
+        # qualifies; anything else still runs as a real child process.
+        target=args[2] if '/' in args[2] else next((os.path.join(d,args[2]) for d in os.environ['PATH'].split(os.pathsep) if os.access(os.path.join(d,args[2]),os.X_OK)),None)
+        try:same=target is not None and os.access(target,os.X_OK) and os.path.samefile(target,__file__)
+        except OSError:same=False
+        if same:
+            sys.argv=[target,*args[3:]]
+            exec(compile(Path(target).read_text(),target,'exec'),{'__name__':'__main__','__file__':target})
+            sys.exit(0)
         import subprocess
         sys.exit(subprocess.run(args[2:]).returncode)
     elif args[0]=='atomic-link':
@@ -175,7 +186,7 @@ class InstallTests(unittest.TestCase):
         (self.pkg / '.valid').write_text('hnd\nqca\nipq32\nipq64\nmtk\n')
         (self.pkg / 'scripts/tailscale_lib.sh').write_text(LIBRARY)
         command = self.mock / 'mock-command'
-        command.write_text(MOCK.replace('#!/usr/bin/env python3', '#!' + sys.executable))
+        command.write_text(MOCK.replace('#!/usr/bin/env python3', '#!' + sys.executable + ' -S'))
         command.chmod(0o755)
         for name in ('dbus', 'nvram', 'uname', 'flock', 'df', 'mv'):
             (self.mock / name).symlink_to(command)
