@@ -18,7 +18,7 @@
 <script type="text/javascript" src="/popup.js"></script>
 <script type="text/javascript" src="/validator.js"></script>
 <script type="text/javascript" src="/res/softcenter.js"></script>
-<script type="text/javascript" src="/res/tailscale3.js?v=3.5.0"></script>
+<script type="text/javascript" src="/res/tailscale3.js?v=3.5.1"></script>
 <style type="text/css">
 .FormTitle, .FormTable, .FormTable th, .FormTable td, .FormTable_table, .FormTable_table th, .FormTable_table td {
     font-size:14px; font-family:Roboto-Light,"Microsoft JhengHei",sans-serif;
@@ -40,7 +40,7 @@
 .ts_route_input::placeholder { color:#c4d0d4; opacity:1; }
 .ts_route_delete { min-width:60px; width:60px; margin-left:6px; }
 .ts_route_hint { font-size:12px; }
-.ts_route_input[aria-invalid=true] { border:1px solid #ffb95c; outline:1px solid #ffb95c; }
+.ts_route_input[aria-invalid=true], #tailscale_port[aria-invalid=true] { border:1px solid #ffb95c; outline:1px solid #ffb95c; }
 #return_btn { cursor:pointer; float:right; margin:0 10px; }
 #task_log { box-sizing:border-box; width:100%; min-height:180px; resize:vertical; background:rgba(0,0,0,.25); color:#fff; border:1px solid #818181; padding:10px; font:12px/1.6 monospace; }
 #task_panel { padding:12px; border:1px solid #818181; }
@@ -110,7 +110,10 @@ function init() {
 <tr><th>直连协议</th><td>
 <label for="tailscale_ipv4_enable">IPv4</label> <input id="tailscale_ipv4_enable" type="checkbox" disabled="disabled" />
 <label for="tailscale_ipv6_enable" style="margin-left:12px;">IPv6</label> <input id="tailscale_ipv6_enable" type="checkbox" disabled="disabled" />
-<div class="ts_help">允许 Tailscale 通过所选协议进行直连通信（UDP 41641）。关闭可能影响设备直连。</div></td></tr>
+<div class="ts_help">允许 Tailscale 通过所选协议进行直连通信，使用下面的 UDP 端口。关闭可能影响设备直连。</div></td></tr>
+<tr><th><label for="tailscale_port">UDP 端口</label></th><td><input id="tailscale_port" class="input_6_table" type="text" maxlength="5" inputmode="numeric" spellcheck="false" disabled="disabled" />
+<div id="tailscale_port_hint" class="ts_notice ts_route_hint" aria-live="polite"></div>
+<div class="ts_help">Tailscale 收发直连数据用的端口，可填 1024–65535，默认 22893。已被其他程序占用的端口不能使用。</div></td></tr>
 <tr><th><label for="tailscale_advertise_routes">共享本地局域网</label></th><td><input id="tailscale_advertise_routes" type="checkbox" disabled="disabled" />
 <label class="ts_advanced" for="tailscale_custom_routes_enable"><input id="tailscale_custom_routes_enable" type="checkbox" disabled="disabled" /> 高级：自定义网段</label>
 <div class="ts_help">允许 Tailnet 中的其他设备访问本机局域网。启用后，需在管理控制台批准此子网路由。</div>

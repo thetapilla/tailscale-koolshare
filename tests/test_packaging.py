@@ -12,7 +12,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from artifact_utils import archive_tree, check_elf
 from build_core import RECIPE, recipe_hash
-from package import PLATFORMS, build_packages
+from package import PLATFORMS, UNIVERSAL_VALID, build_packages
 from release_core import validated_core
 from resolve_core import lock_hash
 
@@ -73,10 +73,14 @@ class PackagingTests(unittest.TestCase):
     def test_core_keeps_app_connector_and_peerapi_dns_support(self):
         self.assertTrue({"ts_omit_appconnectors", "ts_omit_dns"}.isdisjoint(RECIPE["tags"]))
 
-    def test_six_packages_architecture_selection_matches_universal(self):
-        self.assertEqual(len(self.packages()), 6)
+    def test_seven_packages_architecture_selection_matches_universal(self):
+        self.assertEqual(len(self.packages()), 7)
+        self.assertEqual(PLATFORMS["hnd64"], "arm64")
         with self.open("universal") as universal:
-            self.assertEqual(universal.extractfile("tailscaleks/.valid").read().decode().splitlines(), list(PLATFORMS))
+            # The software center's platforms. "hnd64" would make the
+            # installer treat the universal package as the 64-bit HND one.
+            self.assertEqual(universal.extractfile("tailscaleks/.valid").read().decode().splitlines(), list(UNIVERSAL_VALID))
+            self.assertNotIn("hnd64", UNIVERSAL_VALID)
             for platform, arch in PLATFORMS.items():
                 with self.open(platform) as single:
                     self.assertEqual(single.extractfile("tailscaleks/.valid").read().decode(), platform + "\n")

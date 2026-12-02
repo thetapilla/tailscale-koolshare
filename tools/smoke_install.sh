@@ -11,6 +11,8 @@ module=tailscaleks
 shift 3
 base=/tmp/install-smoke
 mkdir -p "$base/commands"
+# The container's own machine: aarch64 for arm64, armv7l for arm.
+real_uname=$(command -v uname)
 
 # Do not inherit the image's extensive PATH. In particular, od, timeout,
 # mkfifo and mktemp are unavailable to the installer and installed scripts.
@@ -38,7 +40,12 @@ case ${0##*/} in
             lan_ifname) printf 'br0\n';; lan_ipaddr) printf '192.0.2.1\n';;
             lan_netmask) printf '255.255.255.0\n';; *) exit 1;;
         esac;;
-    uname) [ "$1" = -r ] && printf '4.19.183\n';;
+    uname)
+        case $1 in
+            -r) printf '4.19.183\n';;
+            -m) if [ -n "${TSKS_SMOKE_MACHINE:-}" ]; then printf '%s\n' "$TSKS_SMOKE_MACHINE"; else exec "$TSKS_SMOKE_UNAME" -m; fi;;
+            *) exit 1;;
+        esac;;
     df) printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfixture 262144 32768 229376 13%% /tmp\n';;
     iptables|ip6tables)
         printf '%s %s\n' "${0##*/}" "$*" >>"${TSKS_SMOKE_CONFIG%/dbus}/firewall.calls"
@@ -92,7 +99,7 @@ install() {
     ! grep -q 'detect_package\|ks_tar_install' "$pkg/install.sh" || fail 'host package guard rejected installer'
     if ! env PATH="$base/commands" TSKS_ROOT="$case_root/koolshare" \
             TSKS_RUN="$case_root/run" TSKS_WEB="$case_root/web" TSKS_PROC="$case_root/proc" \
-            TSKS_SMOKE_CONFIG="$case_root/dbus" TSKS_SMOKE_MODEL="$model" \
+            TSKS_SMOKE_CONFIG="$case_root/dbus" TSKS_SMOKE_MODEL="$model" TSKS_SMOKE_UNAME="$real_uname" \
             /bin/sh "$pkg/install.sh" >"$case_root/install.log" 2>&1; then
         if [ "$mode" = missing-od ]; then
             grep -q 'od: not found' "$case_root/install.log" || { cat "$case_root/install.log"; fail 'expected missing-od failure'; }
@@ -107,6 +114,22 @@ install() {
     fi
     [ "$mode" != missing-od ] || fail 'older archive unexpectedly installed without od'
     ! grep -q 'not found' "$case_root/install.log" || { cat "$case_root/install.log"; fail 'installer swallowed a missing-command error'; }
+}
+# An installation the installer must refuse: $3 is the exit status, $4 a
+# phrase of the message.
+refused() {
+    case_root=$1
+    pkg=$case_root/package/$module
+    set +e
+    env PATH="$base/commands" TSKS_ROOT="$case_root/koolshare" \
+        TSKS_RUN="$case_root/run" TSKS_WEB="$case_root/web" TSKS_PROC="$case_root/proc" \
+        TSKS_SMOKE_CONFIG="$case_root/dbus" TSKS_SMOKE_MODEL="$model" TSKS_SMOKE_UNAME="$real_uname" \
+        TSKS_SMOKE_MACHINE="${machine:-}" /bin/sh "$pkg/install.sh" >"$case_root/install.log" 2>&1
+    status=$?
+    set -e
+    [ "$status" = "$3" ] || { cat "$case_root/install.log" >&2; fail "$2: exit status $status, expected $3"; }
+    grep -q "$4" "$case_root/install.log" || { cat "$case_root/install.log" >&2; fail "$2: refusal message"; }
+    ! grep -q 'not found' "$case_root/install.log" || { cat "$case_root/install.log" >&2; fail "$2: missing command"; }
 }
 validate() {
     case_root=$1
@@ -195,7 +218,7 @@ ts_unlock
 trap - EXIT HUP INT TERM
 LIFECYCLE
     if ! env PATH="$base/commands" TSKS_ROOT="$ks" TSKS_RUN="$case_root/run" TSKS_WEB="$case_root/web" \
-            TSKS_PROC=/proc TSKS_SMOKE_CONFIG="$case_root/dbus" TSKS_SMOKE_MODEL="$model" \
+            TSKS_PROC=/proc TSKS_SMOKE_CONFIG="$case_root/dbus" TSKS_SMOKE_MODEL="$model" TSKS_SMOKE_UNAME="$real_uname" \
             TSKS_SMOKE_COMBINED="$ks/tailscale/current/tailscale.combined" \
             /bin/sh "$case_root/lifecycle.sh" >"$case_root/lifecycle.log" 2>&1; then
         cat "$case_root/lifecycle.log" "$case_root/run/events.log" >&2
@@ -209,11 +232,102 @@ LIFECYCLE
     printf 'PASS %s: userspace daemon, LocalAPI/settings, FIFO logger, public jobs, legacy firewall argv and preserved disconnect on automatic restart\n' "$arch"
 }
 
+# An installed 32-bit core as the _hnd package leaves it. Switching reads only
+# its descriptor, so it need not run in this container.
+old_core() {
+    case_root=$1
+    mkdir -p "$case_root/old"
+    tar -xzf "/archives/${module}_${version}_universal.tar.gz" -C "$case_root/old" "$module/payload/arm"
+    from=$case_root/old/$module/payload/arm
+    helper=$case_root/package/$module/payload/$arch/tsks-helper
+    name=$("$helper" json-get "$from/descriptor.json" version)-$("$helper" json-get "$from/descriptor.json" build)-arm
+    mkdir -p "$case_root/koolshare/tailscale/cores/$name"
+    cp -p "$from/tailscale.combined" "$from/descriptor.json" "$case_root/koolshare/tailscale/cores/$name/"
+    ln -s tailscale.combined "$case_root/koolshare/tailscale/cores/$name/tailscale"
+    ln -s tailscale.combined "$case_root/koolshare/tailscale/cores/$name/tailscaled"
+    ln -s "cores/$name" "$case_root/koolshare/tailscale/current"
+    ln -s "cores/$name" "$case_root/koolshare/tailscale/previous"
+    printf '{}\n' >"$case_root/koolshare/tailscale/available.json"
+    printf '{}\n' >"$case_root/koolshare/tailscale/available.signed.json"
+    OLD_NAME=$name
+}
+
+# The 64-bit HND package: install and reinstall; the universal package keeps
+# the installed 64-bit core; switching from a 32-bit core, refused while the
+# plugin is enabled; switching from the marketplace plugin's 32-bit core.
+hnd64_cases() {
+    root=$base/hnd64
+    case_root=$root/hnd64
+    prepare "$case_root" hnd64
+    install "$case_root" hnd64
+    validate "$case_root"
+    snapshot "$case_root/koolshare" >"$case_root/installed.tree"
+    snapshot "$case_root/dbus" >"$case_root/installed.config"
+    install "$case_root" "hnd64 (reinstall)"
+    validate "$case_root"
+    snapshot "$case_root/koolshare" >"$case_root/reinstalled.tree"
+    cmp "$case_root/installed.tree" "$case_root/reinstalled.tree" || fail 'hnd64 reinstall changed installed files'
+
+    case_root=$root/universal
+    cp -a "$root/hnd64" "$case_root"
+    rm -rf "$case_root/package" && mkdir "$case_root/package"
+    tar -xzf "/archives/${module}_${version}_universal.tar.gz" -C "$case_root/package"
+    install "$case_root" 'universal over hnd64'
+    validate "$case_root"
+    snapshot "$case_root/koolshare" >"$case_root/installed.tree"
+    snapshot "$case_root/dbus" >"$case_root/installed.config"
+    cmp "$root/hnd64/installed.tree" "$case_root/installed.tree" || fail 'universal package changed the 64-bit installation'
+    cmp "$root/hnd64/installed.config" "$case_root/installed.config" || fail 'universal package changed the 64-bit configuration'
+
+    case_root=$root/switch
+    prepare "$case_root" hnd64
+    old_core "$case_root"
+    # An installed plugin, whose version registration the software center has
+    # already deleted; enabled, so switching is refused.
+    printf '1' >"$case_root/dbus/softcenter_module_${module}_install"
+    printf '3.5.0' >"$case_root/dbus/tailscale_version"
+    printf '1' >"$case_root/dbus/tailscale_enable"
+    refused "$case_root" 'hnd64 over an enabled 32-bit core' 2 '取消勾选「启用 Tailscale」'
+    [ "$(readlink "$case_root/koolshare/tailscale/current")" = "cores/$OLD_NAME" ] || fail 'refused switch changed the core'
+    [ -f "$case_root/koolshare/tailscale/cores/$OLD_NAME/tailscale.combined" ] || fail 'refused switch deleted a core'
+    [ "$(cat "$case_root/dbus/softcenter_module_${module}_version")" = 3.5.0 ] || fail 'refused switch lost the registration'
+    printf '0' >"$case_root/dbus/tailscale_enable"
+    install "$case_root" 'hnd64 over a stopped 32-bit core'
+    validate "$case_root"
+    for name in previous available.json available.signed.json; do
+        [ ! -e "$case_root/koolshare/tailscale/$name" ] && [ ! -L "$case_root/koolshare/tailscale/$name" ] || fail "switch kept $name"
+    done
+    grep -q '已删除 1 个 32 位核心' "$case_root/install.log" || { cat "$case_root/install.log"; fail 'switch report'; }
+
+    case_root=$root/legacy32
+    prepare "$case_root" hnd64
+    mkdir -p "$case_root/old" "$case_root/koolshare/bin"
+    tar -xzf "/archives/${module}_${version}_universal.tar.gz" -C "$case_root/old" "$module/payload/arm/tailscale.combined"
+    cp -p "$case_root/old/$module/payload/arm/tailscale.combined" "$case_root/koolshare/bin/tailscale.combined"
+    ln -s tailscale.combined "$case_root/koolshare/bin/tailscale"
+    ln -s tailscale.combined "$case_root/koolshare/bin/tailscaled"
+    printf '2.0.0' >"$case_root/dbus/tailscale_version"
+    install "$case_root" 'hnd64 over the marketplace 32-bit core'
+    validate "$case_root"
+    [ ! -e "$case_root/koolshare/bin/tailscale.combined" ] || fail 'marketplace 32-bit core kept'
+    printf 'PASS hnd64 (arm64): install, reinstall, universal keeps 64-bit, switch from 32-bit refused while enabled, switch when stopped, switch from the marketplace core\n'
+}
+
 for platform do
     case $platform in
-        hnd) model=RT-AX88U;; qca) model=RT-AX89X;; ipq32) model=ZenWiFi_BD4;;
+        hnd) model=RT-AX88U;; hnd64) model=RT-AX86U_PRO;; qca) model=RT-AX89X;; ipq32) model=ZenWiFi_BD4;;
         ipq64) model=TUF_6500;; mtk) model=TX-AX6000;; *) fail 'unknown platform';;
     esac
+    if [ "$platform" = hnd64 ]; then
+        [ "$mode" != missing-od ] || continue
+        hnd64_cases
+        if [ "${TSKS_SMOKE_LIFECYCLE:-0}" = 1 ]; then
+            lifecycle "$base/hnd64/hnd64"
+            TSKS_SMOKE_LIFECYCLE=0
+        fi
+        rm -rf "$base/hnd64"
+        continue
+    fi
     for package in universal "$platform"; do
         case_root=$base/$platform/$package
         prepare "$case_root" "$package"
@@ -247,6 +361,18 @@ for platform do
         [ "$("$case_root/koolshare/bin/tsks-helper" json-get "$case_root/koolshare/tailscale/current/descriptor.json" origin)" = legacy ] || fail 'legacy core was replaced'
         [ ! -e "$case_root/koolshare/bin/tailscale.combined" ] || fail 'legacy combined file was not migrated'
         printf 'PASS %s (%s): actual payload install, reinstall, legacy migration, identity, modes and universal/standalone equivalence\n' "$platform" "$arch"
+        if [ "$platform" = hnd ] && [ -f "/archives/${module}_${version}_hnd64.tar.gz" ]; then
+            # Refused before any packaged program runs on a 32-bit kernel.
+            # A host that runs 32-bit programs natively may still report
+            # aarch64 here; the kernel under test is the one uname reports.
+            case_root=$base/hnd/hnd64
+            prepare "$case_root" hnd64
+            machine=armv7l
+            refused "$case_root" 'hnd64 on a 32-bit kernel' 1 '本机的 Linux 内核是 32 位'
+            machine=
+            [ ! -e "$case_root/koolshare/tailscale" ] || fail 'refused install created plugin data'
+            printf 'PASS hnd64 refused on a 32-bit kernel (%s)\n' "$arch"
+        fi
         if [ "${TSKS_SMOKE_LIFECYCLE:-0}" = 1 ]; then
             lifecycle "$base/$platform/universal"
             # One actual lifecycle run for each CPU architecture is enough;

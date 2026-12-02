@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the six installation archives from one verified set of inputs."""
+"""Build the seven installation archives from one verified set of inputs."""
 import argparse
 import json
 from pathlib import Path
@@ -11,7 +11,11 @@ from artifact_utils import MAX_BINARY, MODULE, archive_tree, check_elf, sha256
 from prepare_bundle import bundle_identity
 
 ROOT = Path(__file__).resolve().parents[1]
-PLATFORMS = {"hnd": "arm", "qca": "arm", "ipq32": "arm", "ipq64": "arm64", "mtk": "arm64"}
+PLATFORMS = {"hnd": "arm", "hnd64": "arm64", "qca": "arm", "ipq32": "arm", "ipq64": "arm64", "mtk": "arm64"}
+# The software center's platforms. hnd64 is not one: the software center accepts
+# that package on HND models because it matches "hnd" as a substring, and the
+# installer reads the exact name as the 64-bit HND package.
+UNIVERSAL_VALID = ("hnd", "qca", "ipq32", "ipq64", "mtk")
 HOST_INSTALLER_BLOCKED_TEXT = (b"detect_package", b"ks_tar_install")
 
 
@@ -77,7 +81,7 @@ def build_packages(root, out, public_key=None, helper=None):
         check_host_installer(stage / "install.sh")
         stamp_ui(stage, version)
         (stage / "version").write_text(version + "\n")
-        valid = list(PLATFORMS) if platform == "universal" else [platform]
+        valid = list(UNIVERSAL_VALID) if platform == "universal" else [platform]
         (stage / ".valid").write_text("\n".join(valid) + "\n")
         shutil.copyfile(public_key, stage / "release.pub")
         shutil.copyfile(manifest, stage / "release.json")

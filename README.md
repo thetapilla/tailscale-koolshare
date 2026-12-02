@@ -37,18 +37,21 @@ Koolshare 软件中心的 Tailscale 插件<br>
 
 ## 选择安装包
 
-按机型选择；拿不准就用通用包，它包含两种架构，安装时自动选择。
+按机型选择；拿不准就用通用包，它包含两种架构，安装时自动选择。在 HND 机型上，通用包沿用已装核心的架构，全新安装用 32 位。
 
 | 安装包后缀 | 适用机型 | 核心架构 |
 | --- | --- | --- |
-| `_hnd` | 下面没有列出的机型，例如 RT-AX86U Pro、RT-BE86U | ARM32 |
+| `_hnd` | 下面没有列出的机型，例如 RT-AX58U、RT-AX86U Pro、RT-BE86U | ARM32 |
+| `_hnd64` | `_hnd` 的适用机型中，Linux 内核是 64 位的那些。已确认：<br>RT-AX86U Pro、RT-AX86U、RT-AX88U、RT-AX68U、RT-AC86U<br>RT-BE86U、RT-BE88U<br>GT-AX6000、GT-AXE16000 | ARM64 |
 | `_mtk` | 天选游戏路由 `TX-AX6000`<br>TUF GAMING 小旋风 Pro `TUF-AX4200Q`<br>`RT-AX57_Go`<br>ROG 魔盒 `GS7`<br>ROG 魔盒 Air `GS7_Air`<br>ROG 魔盒 X `GS-BE7200X`<br>灵耀魔方 Pro WiFi7 BE9400 `ZenWiFi_BT8P` | ARM64 |
 | `_ipq64` | TUF GAMING 小旋风 Pro WiFi7 `TUF_6500` | ARM64 |
 | `_ipq32` | 灵耀魔方 WiFi7 BE3600 `ZenWiFi_BD4` | ARM32 |
 | `_qca` | `RT-AX89X` | ARM32 |
 | `_universal` | 以上全部机型 | ARM32 + ARM64 |
 
-机型名称后面的编号是固件中的型号标识。HND 机型即使处理器是 64 位，也使用 ARM32 核心，请按上表选择，不要按处理器选。平台包的大小约为通用包的一半，装好后的内容与通用包相同。每个 Release 都附有 `SHA256SUMS`，可以用来核对下载是否完整。
+机型名称后面的编号是固件中的型号标识。没列出的 HND 机型也可以试装 `_hnd64`：Linux 内核是 32 位时，安装器在改动任何东西之前停止。用 `_hnd` 或通用包装好后，如果本机能用 64 位核心，安装日志也会提示。`_hnd` 和 `_hnd64` 之间换装前要先停用插件，见[切换 32 位和 64 位核心](docs/USER-GUIDE.md#切换-32-位和-64-位核心)。
+
+平台包的大小约为通用包的一半，同一架构下装好后的内容与通用包相同。每个 Release 都附有 `SHA256SUMS`，可以用来核对下载是否完整。
 
 ## 与插件市场原版的关系
 

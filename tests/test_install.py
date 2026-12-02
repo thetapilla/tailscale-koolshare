@@ -23,7 +23,7 @@ SHELL = os.environ.get('TSKS_TEST_SHELL', '/bin/sh')
 PLUGIN_VERSION = (ROOT / 'VERSION').read_text().strip()
 FIRMWARE_TOOLS = ('awk', 'cat', 'chmod', 'cp', 'dirname', 'find', 'grep', 'ln',
                   'mkdir', 'readlink', 'rm', 'rmdir', 'sed', 'sleep',
-                  'sync', 'tr', 'wc', 'which')
+                  'tr', 'wc', 'which')
 MOCK = r'''#!/usr/bin/env python3
 import fcntl,hashlib,json,os,sys
 from pathlib import Path
@@ -34,7 +34,7 @@ def read(name,default):
 def write(name,data):(root/name).write_text(json.dumps(data))
 with (root/'calls.jsonl').open('a') as f:f.write(json.dumps([name,args])+'\n')
 if name=='nvram':print(read('nvram.json',{}).get(args[1],''))
-elif name=='uname':print(read('kernel.json','4.19.183'))
+elif name=='uname':print(read('machine.json','armv7l') if args==['-m'] else read('kernel.json','4.19.183'))
 elif name=='df':print('Filesystem 1024-blocks Used Available Capacity Mounted\nfixture 1048576 0 '+str(read('space.json',1048576))+' 0% /')
 elif name=='mv':
     import subprocess
@@ -43,9 +43,13 @@ elif name=='mv':
     sys.exit(subprocess.run(['/bin/mv',*args]).returncode)
 elif name=='dbus':
     data=read('config.json',{})
-    if args[0]=='get':print(data.get(args[1],''))
+    if args[0]=='get':
+        if (root/'fail-dbus-get').exists() and (root/'fail-dbus-get').read_text()==args[1]:sys.exit(1)
+        print(data.get(args[1],''))
     elif args[0]=='set':
-        key,value=args[1].split('=',1);data[key]=value;write('config.json',data)
+        key,value=args[1].split('=',1)
+        if (root/'fail-dbus-set').exists() and (root/'fail-dbus-set').read_text()==key:sys.exit(1)
+        data[key]=value;write('config.json',data)
     elif args[0]=='remove':
         if (root/'fail-dbus-remove').exists() and (root/'fail-dbus-remove').read_text()==args[1]:
             (root/'fail-dbus-remove').unlink();sys.exit(1)
@@ -91,6 +95,9 @@ elif name=='tsks-helper':
         value=read('versions.json',{}).get(digest)
         if not value:sys.exit(1)
         print(value)
+    elif args[0]=='timeout':
+        import subprocess
+        sys.exit(subprocess.run(args[2:]).returncode)
     elif args[0]=='atomic-link':
         target=Path(args[2]); temporary=target.with_name(target.name+'.new')
         temporary.symlink_to(args[1]);temporary.replace(target)
@@ -120,20 +127,17 @@ ts_start() {
  fi
  return 0
 }
-ts_daemon_start() { printf '%s\n' restore-daemon >>"$MOCK_ROOT/lifecycle"; }
-ts_restore_ready() { [ ! -f "$MOCK_ROOT/fail-restore-ready" ]; }
-ts_config_read() { return 0; }
-ts_cron() { printf '%s\n' cron >>"$MOCK_ROOT/lifecycle"; }
-# Restoring, the rules must be those the restored release manages.
-ts_firewall_apply() { printf 'firewall restored=%s\n' "${TS_RESTORED:-0}" >>"$MOCK_ROOT/lifecycle"; }
+ts_pid_alive() { [ -f "$MOCK_ROOT/daemon-alive" ]; }
 '''
 
 
-# The library an existing installation leaves behind; restoring it after a
-# failed install must apply its own rules.
-OLD_LIBRARY = r'''#!/bin/sh
-ts_init() { RUN=$TSKS_RUN; }
-ts_firewall_apply() { printf 'firewall by restored release restored=%s\n' "${TS_RESTORED:-0}" >>"$MOCK_ROOT/lifecycle"; }
+# The boot entry an existing installation leaves behind. After a failed install
+# the restored release starts itself through it; it records whether the
+# installer still held the lifecycle lock.
+OLD_INIT = r'''#!/bin/sh
+if ( exec 9>"$TSKS_RUN/operation.lock"; flock -n 9 ); then lock=free; else lock=held; fi
+printf 'restored %s %s lock=%s\n' "${0##*/}" "$*" "$lock" >>"$MOCK_ROOT/lifecycle"
+[ ! -f "$MOCK_ROOT/fail-restored-start" ]
 '''
 
 
@@ -254,6 +258,9 @@ class InstallTests(unittest.TestCase):
         (self.ks / 'configs/tailscale/tailscaled.state').write_text('preserved-identity')
         (self.ks / 'scripts').mkdir()
         (self.ks / 'scripts/tailscale_config').write_text('never execute old opaque control file')
+        (self.ks / 'init.d').mkdir()
+        (self.ks / 'init.d/S96tailscale.sh').write_text(OLD_INIT)
+        (self.ks / 'init.d/S96tailscale.sh').chmod(0o755)
         self.write('config.json', {'tailscale_version': '2.0.0', 'tailscale_enable': '0', 'tailscale_accept_routes': '0'})
         return core
 
@@ -268,7 +275,6 @@ class InstallTests(unittest.TestCase):
             (target / name).symlink_to('tailscale.combined')
         (self.ks / 'tailscale/current').symlink_to('cores/1.90.2-r1-arm')
         (self.ks / 'tailscale/previous').symlink_to('cores/1.90.2-r1-arm')
-        (self.ks / 'scripts/tailscale_lib.sh').write_text(OLD_LIBRARY)
         return core
 
     def test_fresh_install_selects_only_local_arch_and_registers_after_start(self):
@@ -516,13 +522,11 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.ks / 'res/tailscale3.js').exists())
         self.assertFalse(list(self.ks.glob('.tailscale-install.*')))
 
-    def test_enabled_upgrade_failure_restarts_restored_state_without_reapplying_preferences(self):
+    def test_enabled_upgrade_failure_starts_the_restored_release_through_its_boot_entry(self):
         self.current()
         original = dict(self.read('config.json'), tailscale_enable='1')
         self.write('config.json', original)
         state = self.ks / 'configs/tailscale/tailscaled.state'
-        # An older logged-in profile may have DNS enabled despite having no
-        # plugin DNS key. Rollback must preserve it and a stopped connection.
         identity = b'{"CorpDNS":true,"WantRunning":false,"PrivateNodeKey":"fixture-identity"}'
         state.write_bytes(identity)
         (self.mock / 'fail-start').touch()
@@ -531,21 +535,24 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(state.read_bytes(), identity)
         calls = (self.mock / 'lifecycle').read_text().splitlines()
         self.assertEqual(len([value for value in calls if value.startswith('start version=')]), 1)
-        self.assertEqual(calls[-3:], ['restore-daemon', 'cron', 'firewall by restored release restored=0'])
-        self.assertNotIn('tailscale_accept_dns', self.read('config.json'))
+        # The restored release takes the lifecycle lock itself.
+        self.assertEqual(calls[-1], 'restored S96tailscale.sh start lock=free')
+        self.assertEqual((self.ks / 'init.d/S96tailscale.sh').read_text(), OLD_INIT)
         self.assertEqual((self.ks / 'scripts/tailscale_config').read_text(), 'never execute old opaque control file')
+        self.assertFalse(list(self.ks.glob('.tailscale-install.*')))
 
-    def test_restore_readiness_failure_retains_install_backup(self):
+    def test_a_disabled_restored_release_is_not_started(self):
+        self.current(); (self.mock / 'fail-start').touch(); self.install(False)
+        self.assertNotIn('restored', (self.mock / 'lifecycle').read_text())
+
+    def test_a_restored_release_that_fails_to_start_is_reported(self):
         self.current()
         self.write('config.json', dict(self.read('config.json'), tailscale_enable='1'))
-        (self.mock / 'fail-start').touch()
-        (self.mock / 'fail-restore-ready').touch()
+        (self.mock / 'fail-start').touch(); (self.mock / 'fail-restored-start').touch()
         result = self.install(False)
-        self.assertIn('自动恢复未全部完成', result.stderr)
-        self.assertTrue(list(self.ks.glob('.tailscale-install.*')))
-        calls = (self.mock / 'lifecycle').read_text().splitlines()
-        self.assertEqual(calls[-1], 'restore-daemon')
-        self.assertEqual(len([value for value in calls if value.startswith('start version=')]), 1)
+        self.assertIn('已恢复安装前的插件，但服务没有启动成功', result.stderr)
+        self.assertNotIn('自动恢复未全部完成', result.stderr)
+        self.assertFalse(list(self.ks.glob('.tailscale-install.*')))
 
     def test_shared_lifecycle_lock_blocks_install_without_stopping_service(self):
         with (self.run / 'operation.lock').open('w') as lock:
@@ -606,22 +613,11 @@ class InstallTests(unittest.TestCase):
                 if proc.poll() is None: proc.terminate()
             unrelated.wait(timeout=5); waiter.join(5)
 
-    def test_failed_legacy_upgrade_restarts_original_socket_and_default_port(self):
+    def test_failed_legacy_upgrade_starts_the_marketplace_plugin_through_its_boot_entry(self):
         self.legacy()
-        daemon = self.ks / 'bin/tailscaled'; daemon.unlink()
-        daemon.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" >"$MOCK_ROOT/legacy-argv"\n')
-        daemon.chmod(0o755)
         config = self.read('config.json'); config['tailscale_enable'] = '1'; self.write('config.json', config)
         (self.mock / 'fail-start').touch(); self.install(False)
-        # Fixture readiness is mocked, so wait for the detached argv recorder.
-        for unused in range(100):
-            if (self.mock / 'legacy-argv').exists(): break
-            time.sleep(0.01)
-        # The old daemon had no explicit port: retain its own default.
-        argv = (self.mock / 'legacy-argv').read_text().splitlines()
-        self.assertEqual(argv, ['--state=' + str(self.ks / 'configs/tailscale/tailscaled.state'), '--socket=/var/run/tailscale/tailscaled.sock'])
-        self.assertIn(['status', '/var/run/tailscale/tailscaled.sock'], self.calls('tsks-helper'))
-        self.assertIn('firewall restored=1', (self.mock / 'lifecycle').read_text())
+        self.assertEqual((self.mock / 'lifecycle').read_text().splitlines()[-1], 'restored S96tailscale.sh start lock=free')
         self.assertEqual(self.read('config.json'), config)
 
     def test_failed_fresh_start_preserves_newly_generated_identity(self):
@@ -630,12 +626,308 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.ks / 'tailscale/current').exists())
         self.assertNotIn('tailscale_version', self.read('config.json'))
 
+    def hnd64_package(self):
+        (self.pkg / '.valid').write_text('hnd64\n')
+        shutil.rmtree(self.pkg / 'payload/arm')
+        self.checksums()
+
+    def hnd_package(self):
+        (self.pkg / '.valid').write_text('hnd\n')
+        shutil.rmtree(self.pkg / 'payload/arm64')
+        self.checksums()
+
+    def installed_core(self, name, arch, marker=b'installed'):
+        core = binary(arch, marker)
+        target = self.ks / 'tailscale/cores' / name
+        target.mkdir(parents=True)
+        (target / 'tailscale.combined').write_bytes(core)
+        (target / 'tailscale.combined').chmod(0o755)
+        version, build = name.split('-')[:2]
+        (target / 'descriptor.json').write_text(json.dumps(descriptor(core, arch, version, build)))
+        for entry in ('tailscale', 'tailscaled'):
+            (target / entry).symlink_to('tailscale.combined')
+        versions = self.read('versions.json'); versions[hashlib.sha256(core).hexdigest()] = version; self.write('versions.json', versions)
+        return core
+
+    def registered(self):
+        # An installed plugin. The software center deleted the version
+        # registration before it ran the installer.
+        keys = {'softcenter_module_tailscaleks_install': '1', 'softcenter_module_tailscaleks_name': 'tailscaleks', 'tailscale_version': '3.5.0'}
+        self.write('config.json', dict(self.read('config.json'), **keys))
+
+    def test_hnd64_package_installs_the_64_bit_core_on_a_64_bit_kernel(self):
+        self.write('machine.json', 'aarch64'); self.hnd64_package()
+        result = self.install()
+        self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.102.4-r1-arm64')
+        self.assertIn(['elf', str(self.pkg / 'payload/arm64/tailscale.combined'), 'arm64'], self.calls('tsks-helper'))
+        self.assertIn('（hnd / arm64）', result.stdout)
+        self.assertNotIn('_hnd64', result.stdout)
+
+    def test_hnd64_package_is_refused_on_a_32_bit_kernel_before_any_program_runs(self):
+        self.hnd64_package()
+        result = self.install(False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('本机的 Linux 内核是 32 位，不能运行；请改用 _hnd 安装包', result.stderr)
+        self.assertEqual(self.calls('tsks-helper'), [])
+        self.assertFalse((self.mock / 'lifecycle').exists())
+        self.assertFalse((self.ks / 'tailscale').exists())
+
+    def test_hnd64_package_is_refused_on_other_platforms(self):
+        self.write('machine.json', 'aarch64'); self.hnd64_package()
+        self.write('nvram.json', {'productid': 'TX-AX6000'})
+        result = self.install(False)
+        self.assertIn('安装包与固件平台不匹配', result.stderr)
+        self.assertEqual(self.calls('tsks-helper'), [])
+
+    def test_universal_package_keeps_an_installed_64_bit_core_on_hnd(self):
+        self.write('machine.json', 'aarch64')
+        old = self.installed_core('1.90.2-r1-arm64', 'arm64')
+        (self.ks / 'tailscale/current').symlink_to('cores/1.90.2-r1-arm64')
+        result = self.install()
+        self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.90.2-r1-arm64')
+        self.assertEqual((self.ks / 'tailscale/current/tailscale.combined').read_bytes(), old)
+        self.assertIn(['elf', str(self.pkg / 'payload/arm64/tailscale.combined'), 'arm64'], self.calls('tsks-helper'))
+        self.assertNotIn('已删除', result.stdout)
+
+    def test_a_32_bit_install_on_a_64_bit_hnd_kernel_mentions_the_64_bit_package(self):
+        for machine, mentioned in (('aarch64', True), ('armv7l', False)):
+            with self.subTest(machine=machine):
+                shutil.rmtree(self.ks); self.ks.mkdir(); self.write('config.json', {})
+                self.write('machine.json', machine)
+                result = self.install()
+                self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.102.4-r1-arm')
+                self.assertEqual('也可以改用 _hnd64 安装包' in result.stdout, mentioned)
+
+    def switch_fixture(self):
+        """A stopped 32-bit installation with a rollback core and an update offer."""
+        self.current()
+        # This plugin keeps no core in the marketplace plugin's location.
+        (self.ks / 'bin/tailscale.combined').unlink()
+        self.installed_core('1.80.0-r1-arm', 'arm', b'older')
+        (self.ks / 'tailscale/previous').unlink(); (self.ks / 'tailscale/previous').symlink_to('cores/1.80.0-r1-arm')
+        (self.ks / 'tailscale/cores/.candidate-77').mkdir()
+        (self.ks / 'tailscale/available.json').write_text('{}')
+        (self.ks / 'tailscale/available.signed.json').write_text('{}')
+        self.write('machine.json', 'aarch64'); self.hnd64_package()
+
+    def test_switching_is_refused_while_the_plugin_runs(self):
+        for condition in ('enabled', 'daemon', 'marketplace'):
+            with self.subTest(condition=condition):
+                shutil.rmtree(self.ks); self.ks.mkdir(); shutil.rmtree(self.base / 'proc'); (self.base / 'proc').mkdir()
+                (self.base / 'proc/meminfo').write_text('MemAvailable: 131072 kB\n')
+                (self.mock / 'daemon-alive').unlink(missing_ok=True)
+                self.write('versions.json', {}); self.pkg_restore()
+                self.switch_fixture(); self.registered()
+                if condition == 'enabled':
+                    self.write('config.json', dict(self.read('config.json'), tailscale_enable='1'))
+                elif condition == 'daemon':
+                    (self.mock / 'daemon-alive').touch()
+                else:
+                    folder = self.base / 'proc/4321'; folder.mkdir()
+                    argv = [str(self.ks / 'bin/tailscaled'), '--state=' + str(self.ks / 'configs/tailscale/tailscaled.state')]
+                    (folder / 'cmdline').write_bytes(b'\0'.join(part.encode() for part in argv) + b'\0')
+                before = self.read('config.json')
+                result = self.install(False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('这个安装包使用 64 位核心，路由器上装的是 32 位核心', result.stderr)
+                self.assertIn('取消勾选「启用 Tailscale」并点「应用设置」', result.stderr)
+                self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.90.2-r1-arm')
+                self.assertEqual((self.ks / 'tailscale/previous').readlink().as_posix(), 'cores/1.80.0-r1-arm')
+                self.assertEqual(sorted(p.name for p in (self.ks / 'tailscale/cores').iterdir()), ['.candidate-77', '1.80.0-r1-arm', '1.90.2-r1-arm'])
+                self.assertTrue((self.ks / 'tailscale/available.json').exists())
+                self.assertFalse((self.mock / 'lifecycle').exists())
+                # The registration stays, with the version put back.
+                self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.5.0'))
+
+    def pkg_restore(self):
+        """Put the universal package back for a new subtest."""
+        shutil.rmtree(self.pkg.parent); self.pkg.parent.mkdir()
+        shutil.copytree(ROOT / 'plugin', self.pkg)
+        (self.pkg / 'version').write_text(PLUGIN_VERSION + '\n')
+        (self.pkg / '.valid').write_text('hnd\nqca\nipq32\nipq64\nmtk\n')
+        (self.pkg / 'scripts/tailscale_lib.sh').write_text(LIBRARY)
+        manifest = {'valid': True}; versions = self.read('versions.json')
+        for arch in ('arm', 'arm64'):
+            target = self.pkg / 'payload' / arch
+            target.mkdir(parents=True)
+            core = binary(arch)
+            (target / 'tailscale.combined').write_bytes(core); (target / 'tailscale.combined').chmod(0o755)
+            shutil.copyfile(self.mock / 'mock-command', target / 'tsks-helper'); (target / 'tsks-helper').chmod(0o755)
+            desc = descriptor(core, arch)
+            (target / 'descriptor.json').write_text(json.dumps(desc))
+            manifest[arch] = desc; versions[desc['binary_sha256']] = desc['version']
+        (self.pkg / 'release.json').write_text(json.dumps(manifest))
+        self.write('versions.json', versions)
+        self.checksums()
+
+    def test_switching_a_stopped_plugin_replaces_every_core_without_starting_it(self):
+        self.switch_fixture()
+        state = (self.ks / 'configs/tailscale/tailscaled.state').read_text()
+        result = self.install()
+        # Only the firmware tools the installer has always used.
+        self.assertNotIn('not found', result.stderr)
+        cores = self.ks / 'tailscale/cores'
+        self.assertEqual([p.name for p in cores.iterdir()], ['1.102.4-r1-arm64'])
+        self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.102.4-r1-arm64')
+        for name in ('previous', 'available.json', 'available.signed.json'):
+            self.assertFalse(os.path.lexists(self.ks / 'tailscale' / name), name)
+        self.assertIn('已删除 2 个 32 位核心，改用安装包附带的 64 位核心 1.102.4（r1）；启用插件后生效。', result.stdout)
+        self.assertEqual((self.ks / 'configs/tailscale/tailscaled.state').read_text(), state)
+        self.assertEqual(self.read('config.json')['tailscale_accept_routes'], '0')
+        # The bundled core ran before anything was deleted.
+        calls = self.calls('tsks-helper')
+        self.assertLess(calls.index(['version', str(self.pkg / 'payload/arm64/tailscale.combined')]),
+                        calls.index(['atomic-link', 'cores/1.102.4-r1-arm64', str(self.ks / 'tailscale/current')]))
+
+    def test_switching_back_to_the_32_bit_package(self):
+        self.write('machine.json', 'aarch64')
+        self.installed_core('1.90.2-r1-arm64', 'arm64')
+        (self.ks / 'tailscale/current').symlink_to('cores/1.90.2-r1-arm64')
+        self.hnd_package()
+        result = self.install()
+        self.assertEqual([p.name for p in (self.ks / 'tailscale/cores').iterdir()], ['1.102.4-r1-arm'])
+        self.assertIn('已删除 1 个 64 位核心，改用安装包附带的 32 位核心', result.stdout)
+
+    def test_switching_from_the_marketplace_32_bit_core(self):
+        self.legacy(); self.write('machine.json', 'aarch64'); self.hnd64_package()
+        result = self.install()
+        self.assertFalse(os.path.lexists(self.ks / 'bin/tailscale.combined'))
+        self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.102.4-r1-arm64')
+        self.assertIn('已删除 1 个 32 位核心', result.stdout)
+        self.assertEqual((self.ks / 'configs/tailscale/tailscaled.state').read_text(), 'preserved-identity')
+
+    def test_an_unrunnable_bundled_core_stops_a_switch_before_deleting(self):
+        self.switch_fixture()
+        self.write('versions.json', {})
+        result = self.install(False)
+        self.assertIn('核心无法执行或读取版本超时', result.stderr)
+        self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.90.2-r1-arm')
+        self.assertTrue((self.ks / 'tailscale/cores/1.80.0-r1-arm').is_dir())
+
+    def test_a_failure_after_switching_leaves_no_core_and_keeps_the_registration(self):
+        self.switch_fixture(); self.registered()
+        (self.mock / 'fail-move').touch()
+        result = self.install(False)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(os.path.lexists(self.ks / 'tailscale/current'))
+        self.assertEqual(list((self.ks / 'tailscale/cores').iterdir()), [])
+        self.assertEqual((self.ks / 'scripts/tailscale_config').read_text(), 'never execute old opaque control file')
+        config = self.read('config.json')
+        self.assertEqual(config['softcenter_module_tailscaleks_install'], '1')
+        self.assertEqual(config['softcenter_module_tailscaleks_version'], '3.5.0')
+
+    @unittest.skipIf(os.geteuid() == 0, 'root deletes from a read-only directory')
+    def test_an_interrupted_deletion_leaves_no_pointer_and_a_new_install_succeeds(self):
+        self.switch_fixture()
+        locked = self.ks / 'tailscale/cores/1.80.0-r1-arm/locked'
+        locked.mkdir(); (locked / 'file').write_text('x'); locked.chmod(0o500)
+        try:
+            result = self.install(False)
+            self.assertIn('无法删除已安装的核心', result.stderr)
+            # The pointers went first, so nothing points at a deleted core.
+            for name in ('current', 'previous'):
+                self.assertFalse(os.path.lexists(self.ks / 'tailscale' / name), name)
+        finally:
+            locked.chmod(0o700)
+        # The retry finds cores nothing points at and removes them too.
+        result = self.install()
+        self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.102.4-r1-arm64')
+        self.assertEqual([p.name for p in (self.ks / 'tailscale/cores').iterdir()], ['1.102.4-r1-arm64'])
+        self.assertIn('已删除 2 个没有使用的旧核心。', result.stdout)
+
+    def test_a_core_whose_metadata_disagrees_is_never_switched(self):
+        # The directory says 64-bit, the descriptor 32-bit.
+        self.write('machine.json', 'aarch64')
+        self.installed_core('1.90.2-r1-arm64', 'arm64')
+        target = self.ks / 'tailscale/cores/1.90.2-r1-arm64'
+        mislabelled = json.loads((target / 'descriptor.json').read_text()); mislabelled['arch'] = 'arm'
+        (target / 'descriptor.json').write_text(json.dumps(mislabelled))
+        (self.ks / 'tailscale/current').symlink_to('cores/1.90.2-r1-arm64')
+        result = self.install(False)
+        self.assertIn('核心目录与描述中的架构不一致', result.stderr)
+        self.assertTrue((target / 'tailscale.combined').is_file())
+        # The descriptor and directory say 32-bit, the program is 64-bit.
+        shutil.rmtree(self.ks); self.ks.mkdir(); self.write('config.json', {})
+        core = binary('arm64', b'mislabelled')
+        target = self.ks / 'tailscale/cores/1.90.2-r1-arm'
+        target.mkdir(parents=True)
+        (target / 'tailscale.combined').write_bytes(core)
+        (target / 'descriptor.json').write_text(json.dumps(descriptor(core, 'arm', '1.90.2', 'r1')))
+        (self.ks / 'tailscale/current').symlink_to('cores/1.90.2-r1-arm')
+        self.hnd64_package()
+        result = self.install(False)
+        self.assertIn('核心 ELF 格式或架构不匹配', result.stderr)
+        self.assertTrue((target / 'tailscale.combined').is_file())
+
+    def test_a_registration_that_cannot_be_put_back_is_reported(self):
+        self.current(); self.registered()
+        self.write('space.json', 4096)
+        (self.mock / 'fail-dbus-set').write_text('softcenter_module_tailscaleks_version')
+        result = self.install(False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('软件中心的版本登记未能补回', result.stderr)
+        # Without a recorded version there is nothing to put back.
+        (self.mock / 'fail-dbus-set').unlink()
+        config = self.read('config.json'); del config['tailscale_version']; self.write('config.json', config)
+        result = self.install(False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('软件中心的版本登记未能补回', result.stderr)
+
+    def test_a_switch_stops_when_the_enable_setting_cannot_be_read(self):
+        self.switch_fixture()
+        (self.mock / 'fail-dbus-get').write_text('tailscale_enable')
+        result = self.install(False)
+        self.assertIn('无法读取插件设置，没有做任何改动', result.stderr)
+        self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.90.2-r1-arm')
+        self.assertTrue((self.ks / 'tailscale/cores/1.80.0-r1-arm').is_dir())
+        self.assertFalse((self.mock / 'lifecycle').exists())
+
+    def test_failed_upgrades_keep_the_software_center_registration(self):
+        # Refused before any change.
+        self.current(); self.registered(); before = self.read('config.json')
+        self.write('space.json', 4096)
+        result = self.install(False)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.5.0'))
+        # Restored after a late failure.
+        self.write('space.json', 1048576)
+        self.write('config.json', before)
+        (self.mock / 'fail-start').touch()
+        result = self.install(False)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.5.0'))
+
+    def test_a_failed_fresh_install_leaves_no_registration(self):
+        self.write('space.json', 4096)
+        result = self.install(False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.registration(), {})
+
+    def test_port_default_is_written_for_fresh_installs_and_upgrades_and_kept_when_set(self):
+        self.install()
+        self.assertEqual(self.read('config.json')['tailscale_port'], '22893')
+        shutil.rmtree(self.ks); self.ks.mkdir(); self.write('config.json', {})
+        self.current(); self.install()
+        self.assertEqual(self.read('config.json')['tailscale_port'], '22893')
+        self.write('config.json', dict(self.read('config.json'), tailscale_port='41641'))
+        self.install()
+        self.assertEqual(self.read('config.json')['tailscale_port'], '41641')
+
     def test_license_is_installed_and_scripts_need_no_command_builtin(self):
         (self.pkg / 'res/LICENSE-tailscale.txt').write_text('license notice')
         self.checksums(); self.install()
         self.assertEqual((self.ks / 'res/LICENSE-tailscale.txt').read_text(), 'license notice')
         self.assertNotIn('command -v', (self.pkg / 'install.sh').read_text())
         self.assertNotIn('command -v', (self.pkg / 'uninstall.sh').read_text())
+
+    def test_variables_before_non_ascii_text_are_braced(self):
+        # In a UTF-8 locale some shells take the first byte of a following
+        # multibyte character as part of the name and drop it.
+        import re
+        scripts = [ROOT / 'plugin/install.sh', ROOT / 'plugin/uninstall.sh', *sorted((ROOT / 'plugin/scripts').iterdir()), *sorted((ROOT / 'plugin/init.d').iterdir())]
+        for path in scripts:
+            for number, line in enumerate(path.read_bytes().splitlines(), 1):
+                self.assertIsNone(re.search(rb'\$[A-Za-z_][A-Za-z0-9_]*[\x80-\xff]', line), f'{path.name}:{number}')
 
     def test_uninstall_preserves_identity_preferences_and_unrelated_files(self):
         self.legacy(); self.install()

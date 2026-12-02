@@ -227,6 +227,24 @@ func run(a []string) error {
 		}
 		fmt.Println(n)
 		return nil
+	case "udp-free":
+		if len(a) != 2 {
+			return errors.New("udp-free PORT")
+		}
+		port, e := udpPort(a[1])
+		if e != nil {
+			return e
+		}
+		taken, e := udpPortTaken(port)
+		if e != nil {
+			return e
+		}
+		if len(taken) == 0 {
+			fmt.Println("free")
+		} else {
+			fmt.Println("busy " + strings.Join(taken, " "))
+		}
+		return nil
 	case "cidr":
 		if len(a) != 3 {
 			return errors.New("cidr IP NETMASK")

@@ -27,6 +27,9 @@
     var configNotice = '', statusNotice = '', statusReadNotice = '', baseline = '', refreshingStatus = false;
     var jobStarted = 0, jobPaused = false, JOB_WINDOW = 15 * 60 * 1000;
     var routeRows = [], routeSerial = 0, baselineRoutes = '', legacyDraft = 0, routesNotice = '';
+    // The port is sent only when it changed; portDrafted marks a value typed
+    // on this page or restored from an unfinished task, which a config read keeps.
+    var portDefault = '22893', baselinePort = portDefault, portDrafted = false;
     var connectorKnown = false, connectorDraft = false;
 
     function node(id) { return doc.getElementById(id); }
@@ -89,6 +92,7 @@
             invalid_config_snapshot: '设置提交无效，请刷新页面后重新设置。',
             invalid_configuration: '已保存的设置无效，请检查设置后重新应用。',
             invalid_custom_routes: '自定义网段无效，请检查标出的条目后重新应用。',
+            invalid_port: 'UDP 端口无效，请填写 1024–65535 之间的整数。',
             local_api_unavailable: '暂时无法读取本机服务状态；请查看运行状态或生成诊断摘要。'
         };
         return labels[code] || (code ? '操作返回错误：' + code + '。请查看操作日志。' : '请查看操作日志，确认详情后重试。');
@@ -101,6 +105,16 @@
         if (value === '0' || value === 0 || value === false) { return '0'; }
         return defaults[key] || '0';
     }
+    function portDraft() { return node('tailscale_port') ? node('tailscale_port').value.trim() : baselinePort; }
+    function validPort(value) { return /^[1-9][0-9]{3,4}$/.test(value) && Number(value) >= 1024 && Number(value) <= 65535; }
+    function portHint() {
+        // An invalid saved value counts too: the service cannot start with it.
+        var el = node('tailscale_port'), bad = !validPort(portDraft());
+        text('tailscale_port_hint', bad ? '请填写 1024–65535 之间的整数。' : '');
+        if (el) { if (bad) { el.setAttribute('aria-invalid', 'true'); } else { el.removeAttribute('aria-invalid'); } }
+        return !bad;
+    }
+    function isDirty() { return snapshot() !== baseline || routesDraft() !== baselineRoutes || portDraft() !== baselinePort; }
     function routesDraft() {
         return routeRows.map(function (item) { return item.input.value.trim(); }).filter(Boolean).join(',');
     }
@@ -119,7 +133,7 @@
     function draftChanged() {
         if (busy || !configReady) { return; }
         clearRouteErrors();
-        dirty = snapshot() !== baseline || routesDraft() !== baselineRoutes;
+        dirty = isDirty();
         controls();
     }
     function routeHint(item) {
@@ -177,6 +191,9 @@
         legacyDraft = task.draft.length < keys.length ? task.draft.length : 0;
         connectorDraft = task.draft.length >= 10;
         if (task.draft.length >= 9 && typeof task.routes === 'string') { setRoutes(task.routes); }
+        if (typeof task.port === 'string' && /^[0-9]{1,5}$/.test(task.port) && node('tailscale_port')) {
+            node('tailscale_port').value = task.port; portDrafted = true;
+        }
         dirty = true;
     }
     function activeTask() { return pending || submitted || job; }
@@ -210,6 +227,7 @@
         node('tailscale_app_connector_periodic').disabled = locked || !full || !node('tailscale_app_connector').checked;
         visible('app_connector_migration', configReady && !full);
         routeRows.forEach(function (item) { item.input.disabled = locked; item.button.disabled = locked; });
+        if (node('tailscale_port')) { node('tailscale_port').disabled = locked; }
         if (node('custom_routes_add')) { node('custom_routes_add').disabled = locked || routeRows.length >= 32; }
         visible('custom_routes_editor', !!node('tailscale_custom_routes_enable').checked);
         for (i = 0; i < buttons.length; i++) { if (node(buttons[i])) { node(buttons[i]).disabled = locked; } }
@@ -276,7 +294,13 @@
             }
             baseline = keys.map(function (key, index) { return configured(index === 9 ? connector : data[key], key); }).join('');
             baselineRoutes = typeof data.tailscale_custom_routes === 'string' ? data.tailscale_custom_routes : '';
-            dirty = snapshot() !== baseline || routesDraft() !== baselineRoutes;
+            // An unset port is the backend's default. An invalid saved value
+            // is shown as it is, to be corrected.
+            baselinePort = plain(data.tailscale_port, 16) || portDefault;
+            if (node('tailscale_port') && (!dirty || !portDrafted)) { node('tailscale_port').value = baselinePort; }
+            if (!dirty) { portDrafted = false; }
+            dirty = isDirty();
+            portHint();
             configReady = true;
             configDue = Infinity;
             configNotice = '';
@@ -290,7 +314,7 @@
             connectorKnown = true;
             if (!connectorDraft) { node('tailscale_app_connector').checked = appc.advertise; }
             baseline = baseline.slice(0, 9) + (appc.advertise ? '1' : '0') + baseline.slice(10);
-            if (configReady) { dirty = snapshot() !== baseline || routesDraft() !== baselineRoutes; }
+            if (configReady) { dirty = isDirty(); }
         }
         if (appc && appc.advertise === false) { visible('app_connector_status', false); return; }
         if ((!appc || appc.advertise === null) && (changing || refreshingStatus)) { message = changing ? '等待操作完成' : '正在刷新状态…'; }
@@ -324,12 +348,15 @@
         var auth = safeAuth(data.auth_url), link = node('auth_link');
         var installed = plain(core.installed), current = plain(data.core_version) || installed;
         var available = coreLabel(core.available, core.available_build), previous = coreLabel(core.previous, core.previous_build);
+        var currentLabel, bitness;
         canUpdate = core.update_available === true;
         canRollback = core.can_rollback === true;
         canCleanup = core.can_cleanup === true;
         keepShown();
         text('plugin_version', plain(data.plugin_version) || '版本未知');
-        text('core_current', coreLabel(current, current === installed ? core.installed_build : '') || '版本不可用');
+        currentLabel = coreLabel(current, current === installed ? core.installed_build : '');
+        bitness = { arm: '32 位', arm64: '64 位' }[core.arch];
+        text('core_current', currentLabel ? currentLabel + (bitness ? '，' + bitness : '') : '版本不可用');
         text('core_latest', available ? available + (core.update_available === false ? '（与当前核心相同）' : '') : '暂无检查结果');
         text('core_rollback_target', canRollback && previous ? '将回退到 ' + previous : '');
         visible('core_rollback_target', canRollback && !!previous);
@@ -448,7 +475,7 @@
     }
     function beginJob(action, uncertain) {
         job = { id: action.id, title: action.title, method: action.method, intent: action.intent, targetEnabled: action.targetEnabled,
-            draft: action.draft, routes: action.routes, phase: action.phase || 'accepted', confirmed: !uncertain,
+            draft: action.draft, routes: action.routes, port: action.port, phase: action.phase || 'accepted', confirmed: !uncertain,
             startedAt: typeof action.startedAt === 'number' && action.startedAt <= clock() ? action.startedAt : clock(),
             reloadConfig: action.reloadConfig === true || action.method === 'tailscale_config' };
         jobStarted = job.startedAt;
@@ -597,6 +624,10 @@
         if (method === 'tailscale_config') {
             pending.draft = params[1];
             pending.routes = routesDraft();
+            // A port the submission leaves out is the saved one: after a
+            // failure the page reads it again instead of keeping its own.
+            portDrafted = params.length > 3;
+            if (portDrafted) { pending.port = params[3]; }
             pending.targetEnabled = params[1].charAt(0) === '1';
             pending.intent = baseline.charAt(0) === params[1].charAt(0) ? 'apply' : pending.targetEnabled ? 'start' : 'stop';
         } else if (method === 'tailscale_core') { pending.intent = params[0]; }
@@ -617,8 +648,9 @@
         return true;
     }
     function apply() {
-        var bits;
+        var bits, params, port = portDraft();
         if (busy || !configReady) { return false; }
+        if (!portHint()) { controls(); return false; }
         // httpdb writes fields before dispatch. Keep the snapshot in params so
         // only the locked backend operation can change persisted settings.
         // An upgrade may leave the connector setting unset until the daemon can
@@ -626,7 +658,11 @@
         // the settings after it, meanwhile.
         bits = snapshot().slice(0, connectorKnown || connectorDraft ? keys.length : 9);
         clearRouteErrors();
-        return action('tailscale_config', ['web_submit', bits, routesWire(routesDraft())], '应用设置', {});
+        params = ['web_submit', bits, routesWire(routesDraft())];
+        // Only a changed port is sent: an unchanged one stays as saved, even
+        // if another page changed it meanwhile.
+        if (port !== baselinePort) { params.push(port); }
+        return action('tailscale_config', params, '应用设置', {});
     }
     function bind(id, event, callback) { if (node(id)) { $(node(id)).on(event, callback); } }
     function init() {
@@ -641,6 +677,8 @@
                 draftChanged();
             });
         });
+        bind('tailscale_port', 'input', function () { portDrafted = true; draftChanged(); portHint(); });
+        bind('tailscale_port', 'change', function () { portDrafted = true; draftChanged(); portHint(); });
         bind('custom_routes_add', 'click', function () {
             if (busy || !configReady || routeRows.length >= 32) { return; }
             addRoute(''); draftChanged();
@@ -683,7 +721,7 @@
                 restoreDraft(saved);
             }
             beginJob({ id: String(saved.id), title: plain(saved.title) || '上次操作', method: plain(saved.method),
-                intent: plain(saved.intent), targetEnabled: saved.targetEnabled === true, draft: saved.draft, routes: saved.routes,
+                intent: plain(saved.intent), targetEnabled: saved.targetEnabled === true, draft: saved.draft, routes: saved.routes, port: saved.port,
                 phase: 'confirming', startedAt: saved.startedAt, reloadConfig: saved.reloadConfig === true }, true);
         }
         controls();

@@ -17,7 +17,7 @@ from artifact_utils import MODULE
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818"
-PLATFORMS = {"hnd": "arm", "qca": "arm", "ipq32": "arm", "ipq64": "arm64", "mtk": "arm64"}
+PLATFORMS = {"hnd": "arm", "hnd64": "arm64", "qca": "arm", "ipq32": "arm", "ipq64": "arm64", "mtk": "arm64"}
 
 
 def main():

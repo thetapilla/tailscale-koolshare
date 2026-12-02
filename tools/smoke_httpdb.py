@@ -378,6 +378,12 @@ sys.exit(7)
         job("tailscale_config", ["web_submit", "011110111101", wire_routes(config["tailscale_custom_routes"])])
         config = json.loads(request_http("/_api/tailscale_"))["result"][0]
         assert config["tailscale_accept_routes_lan"] == "0" and config["tailscale_app_connector_periodic"] == "1", config
+        # A changed UDP port travels as a fourth parameter.
+        job("tailscale_config", ["web_submit", "011110111101", wire_routes(config["tailscale_custom_routes"]), "30000"])
+        config = json.loads(request_http("/_api/tailscale_"))["result"][0]
+        assert config["tailscale_port"] == "30000", config
+        _, bad_port = rpc("tailscale_config", ["web_submit", "011110111101", wire_routes(config["tailscale_custom_routes"]), "80"])
+        assert bad_port == {"accepted": False, "error": "invalid_port"}, bad_port
         job("tailscale_config", ["web_submit", "0111101111", wire_routes(config["tailscale_custom_routes"])])
         assert json.loads(request_http("/_api/tailscale_"))["result"][0] == config
         job("tailscale_config", ["web_submit", "011110111", wire_routes(config["tailscale_custom_routes"])])
@@ -385,7 +391,7 @@ sys.exit(7)
         job("tailscale_config", ["web_submit", "0111101"])
         assert json.loads(request_http("/_api/tailscale_"))["result"][0] == config
         jobs_before = sorted(p.name for p in Path("/tmp/upload").glob("*.json"))
-        for params in (["web_submit", "0111101111"], ["web_submit", "0111101", "b64."], ["web_submit", "0111101111", "b64.", "extra"],
+        for params in (["web_submit", "0111101111"], ["web_submit", "0111101", "b64."], ["web_submit", "0111101111", "b64.", "30000", "extra"],
                        ["web_submit", "01111011110", "b64."]):
             _, invalid_snapshot = rpc("tailscale_config", params)
             assert invalid_snapshot == {"accepted": False, "error": "invalid_config_snapshot"}, invalid_snapshot

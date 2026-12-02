@@ -27,13 +27,14 @@ python3 tools/package.py
 - `prepare_bundle.py` 按 `bundled_core.json` 从对应的 `core-v<VERSION>-<BUILD>` Release 下载原签名清单和两份核心归档，用 `plugin/release.pub` 验证签名，再校验版本、构建号、文件哈希、大小、归档结构和 ELF 架构；两种架构的源码提交和配方也必须一致。全部通过后才替换打包输入：核心解包到 `build/cores/<arch>/`，原签名清单和归档保存在 `build/core-release/`。
   - 已经下载好的核心资源，可以用 `prepare_bundle.py --release-dir /path/to/core-release` 导入。目录里要有 `manifest.json` 和清单列出的两份归档，校验与下载时相同。
   - 打包直接复用这些已签名的资源，不需要发布私钥，也不改动原核心 Release。
-- `package.py` 核对预装版本、签名描述符和 ELF 架构，在 `build/packages/` 中分别暂存六个包，写入版本、前端缓存标识和文件校验清单，并规范化归档元数据。通用包和对应平台包里同架构的 payload、脚本和资源来自同一组输入。安装脚本的完整文本也要通过软件中心的保护规则检查。
+- `package.py` 核对预装版本、签名描述符和 ELF 架构，在 `build/packages/` 中分别暂存七个包，写入版本、前端缓存标识和文件校验清单，并规范化归档元数据。通用包和对应平台包里同架构的 payload、脚本和资源来自同一组输入。安装脚本的完整文本也要通过软件中心的保护规则检查。
 
 安装包写到仓库旁边的 `../dist/`：
 
 ```text
 tailscaleks_<VERSION>_universal.tar.gz
 tailscaleks_<VERSION>_hnd.tar.gz
+tailscaleks_<VERSION>_hnd64.tar.gz
 tailscaleks_<VERSION>_qca.tar.gz
 tailscaleks_<VERSION>_ipq32.tar.gz
 tailscaleks_<VERSION>_ipq64.tar.gz
@@ -61,7 +62,7 @@ python3 tools/smoke_install.py --lifecycle
 
 - 打包前把 `bundled_core.json` 改为当时最新的核心 Release，即 Releases 列表里最新的 `core-v<VERSION>-<BUILD>`，也是核心稳定源指向的版本。
 - 标签为 `v<VERSION>`，标题只写版本号，例如 `3.4.0`。
-- 附件为六个标准安装包和同批的 `SHA256SUMS`。
+- 附件为七个标准安装包和同批的 `SHA256SUMS`。
 - 正文用中文，取 [CHANGELOG](../CHANGELOG.md) 中该版本的小节，末尾附一段安装包说明。正文里的相对链接改成指向该版本标签的绝对链接。
 
 发布前按[发布产物检查](TESTING.md#发布产物检查)核对归档内容。先以非 latest 状态发布，等 Plugin checks 等工作流通过后再设为 latest，让 README 的最新发布入口指向插件安装包。发布后下载全部附件，用 `SHA256SUMS` 复核。

@@ -1175,3 +1175,121 @@ test('cleanup is confirmed, runs as one core task, and is unavailable when nothi
         assert.equal(other.nodes.core_cleanup.disabled, true);
     }
 });
+
+function typePort(h, value) {
+    const input = h.nodes.tailscale_port;
+    assert.equal(input.disabled, false, 'tailscale_port is disabled');
+    input.value = value; input.events.input(); h.advance();
+}
+
+test('the UDP port shows the saved value or the default and is sent only when changed', () => {
+    const h = harness(); h.boot();
+    assert.equal(h.nodes.tailscale_port.value, '22893');
+    assert.equal(h.nodes.settings_notice.textContent, '');
+    h.change('tailscale_exit_node', true);
+    h.click('apply_settings');
+    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '111001100010', 'b64.']);
+
+    const changed = harness(); changed.app.init();
+    changed.reply(changed.next(), [{ tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1', tailscale_port: '30000' }], true);
+    changed.reply(changed.next('tailscale_fettle'), changed.status()); changed.reply(changed.next('tailscale_tsnets'), { interfaces: [] }); changed.advance();
+    assert.equal(changed.nodes.tailscale_port.value, '30000');
+    typePort(changed, '41641');
+    assert.equal(changed.nodes.settings_notice.textContent, '设置尚未应用');
+    typePort(changed, '30000');
+    assert.equal(changed.nodes.settings_notice.textContent, '');
+    typePort(changed, ' 41641 ');
+    changed.click('apply_settings');
+    const write = changed.next('tailscale_config');
+    assert.deepEqual(write.body.params, ['web_submit', '111000100010', 'b64.', '41641']);
+    assert.equal(changed.nodes.tailscale_port.disabled, true);
+});
+
+test('an invalid UDP port is explained and never submitted', () => {
+    for (const value of ['80', '1023', '65536', '022893', '2e4', '', 'abc']) {
+        const h = harness(); h.boot();
+        typePort(h, value);
+        assert.equal(h.nodes.tailscale_port_hint.textContent, '请填写 1024–65535 之间的整数。', value);
+        assert.equal(h.nodes.tailscale_port.attrs['aria-invalid'], 'true');
+        h.nodes.apply_settings.events.click(); h.advance();
+        assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 0, value);
+        typePort(h, '1024');
+        assert.equal(h.nodes.tailscale_port_hint.textContent, '');
+        assert.equal(h.nodes.tailscale_port.attrs['aria-invalid'], undefined);
+    }
+});
+
+test('a rejected port is explained and a failed apply keeps the typed port', () => {
+    const rejected = harness(); rejected.boot(); typePort(rejected, '40000'); rejected.click('apply_settings');
+    rejected.reply(rejected.next('tailscale_config'), { accepted: false, error: 'invalid_port' });
+    assert.equal(rejected.nodes.job_message.textContent, 'UDP 端口无效，请填写 1024–65535 之间的整数。');
+    assert.equal(rejected.nodes.tailscale_port.value, '40000');
+
+    const h = harness(); h.boot(); typePort(h, '40000'); h.click('apply_settings');
+    const write = h.next('tailscale_config');
+    assert.equal(JSON.parse(h.storage.tailscale3_pending).port, '40000');
+    h.accept(write);
+    h.finishJob(reach(h, 'tailscale_job'), 'failed', { message: 'UDP 端口 40000 已被其他程序占用，未应用设置；请换一个端口' });
+    h.reply(reach(h, '/_api/tailscale_'), [{ tailscale_enable: '1' }]); h.advance();
+    assert.equal(h.nodes.tailscale_port.value, '40000');
+    assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+    h.click('apply_settings');
+    assert.deepEqual(reach(h, 'tailscale_config').body.params.slice(3), ['40000']);
+});
+
+test('a reloaded unfinished task restores its port draft; a task without one reads the saved port', () => {
+    for (const [port, expected] of [['40000', '40000'], [undefined, '30000']]) {
+        const saved = { id: '64536', method: 'tailscale_config', draft: '111000100010', routes: '', intent: 'apply' };
+        if (port) { saved.port = port; }
+        const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
+        h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
+        const persisted = { tailscale_enable: '1', tailscale_port: '30000' };
+        h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
+        h.advance(1500); h.finishJob(reach(h, 'tailscale_job'), 'failed');
+        h.reply(reach(h, '/_api/tailscale_'), [persisted]); h.advance();
+        assert.equal(h.nodes.tailscale_port.value, expected, String(port));
+        assert.equal(h.nodes.tailscale_port_hint.textContent, '');
+    }
+});
+
+test('the current core says whether it is 32-bit or 64-bit', () => {
+    for (const [arch, expected] of [['arm64', '1.104.7 (r2)，64 位'], ['arm', '1.104.7 (r2)，32 位'], ['mips', '1.104.7 (r2)'], [undefined, '1.104.7 (r2)']]) {
+        const h = harness(); h.app.init(); h.reply(h.next(), [{}]);
+        h.reply(h.next('tailscale_fettle'), h.status({ core_version: '1.104.7', core: {
+            installed: '1.104.7', installed_build: 'r2', available: '', update_available: false, can_rollback: false, arch } })); h.advance();
+        assert.equal(h.nodes.core_current.textContent, expected, String(arch));
+    }
+});
+
+test('a failed task that left the port out reads the saved port instead of keeping an old edit', () => {
+    const h = harness(); h.app.init();
+    const first = { tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1', tailscale_port: '30000' };
+    h.reply(h.next(), [first], true); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+    typePort(h, '40000'); typePort(h, '30000');
+    h.change('tailscale_exit_node', true);
+    h.click('apply_settings');
+    const write = h.next('tailscale_config');
+    assert.equal(write.body.params.length, 3);
+    h.accept(write);
+    h.finishJob(reach(h, 'tailscale_job'), 'failed');
+    // Another page saved a different port meanwhile.
+    h.reply(reach(h, '/_api/tailscale_'), [{ ...first, tailscale_port: '35000' }]); h.advance();
+    assert.equal(h.nodes.tailscale_port.value, '35000');
+    assert.equal(h.nodes.tailscale_exit_node.checked, true);
+    h.click('apply_settings');
+    assert.equal(reach(h, 'tailscale_config').body.params.length, 3);
+});
+
+test('an invalid saved port is shown with the hint and blocks Apply until corrected', () => {
+    const h = harness(); h.app.init();
+    h.reply(h.next(), [{ tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1', tailscale_port: '80' }], true);
+    h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+    assert.equal(h.nodes.tailscale_port.value, '80');
+    assert.equal(h.nodes.tailscale_port_hint.textContent, '请填写 1024–65535 之间的整数。');
+    h.change('tailscale_exit_node', true);
+    h.nodes.apply_settings.events.click(); h.advance();
+    assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 0);
+    typePort(h, '30000');
+    h.click('apply_settings');
+    assert.deepEqual(h.next('tailscale_config').body.params.slice(3), ['30000']);
+});

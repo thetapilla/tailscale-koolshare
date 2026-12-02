@@ -17,7 +17,10 @@ for field in version version_long backend_state online monitoring_available heal
     value=$(ts_get "$RUN/diagnostics.json" "$field")
     ts_job_log "$field: $value"
 done
-ts_job_log "Linux 内核：$(uname -r)"
+ts_job_log "Linux 内核：$(uname -r)，架构 $(uname -m)"
+arch=$(ts_get "$DATA/current/descriptor.json" arch) || arch=未知
+port=$(ts_read_port) || port=设置无效
+ts_job_log "核心架构：${arch}；UDP 端口：${port}"
 ts_job_log "系统运行时间（秒）：$(awk '{print int($1)}' "$TSKS_PROC/uptime")"
 ts_job_log "可用内存：$(awk '/^MemAvailable:/ {print $2 " KiB"}' "$TSKS_PROC/meminfo")"
 ts_job_log "JFFS 可用空间：$(df -Pk "$DATA" | awk 'END {print $4 " KiB"}')"

@@ -138,6 +138,12 @@ elif name=='tsks-helper':
         import subprocess
         sys.exit(subprocess.run(args[2:]).returncode)
     elif args[0]=='version':print('1.102.4')
+    elif args[0]=='udp-free':
+        if args[1] in read('udp-error.json',[]):sys.exit(1)
+        # A list holds ports taken in both families; a map names the families.
+        busy=read('udp-busy.json',{})
+        if isinstance(busy,list):busy={port:'ipv4 ipv6' for port in busy}
+        print('busy '+busy[args[1]] if args[1] in busy else 'free')
     elif args[0]=='log':
         if read('log_exit.json',0):sys.exit(1)
         with open(args[1],'a') as dest:
@@ -468,7 +474,7 @@ class BackendTests(unittest.TestCase):
         self.assertIn(unrelated, fw["iptables:nat"]["POSTROUTING"])
         self.assertNotIn(legacy, fw["iptables:nat"]["POSTROUTING"])
         self.assertEqual(fw["iptables:filter"]["INPUT"], [["-j", "TSKS_INPUT"]])
-        self.assertEqual(fw["iptables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "41641", "-j", "DROP"]])
+        self.assertEqual(fw["iptables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "22893", "-j", "DROP"]])
         self.assertEqual(fw["ip6tables:filter"]["TSKS_INPUT"], [])
         self.assertEqual(fw["iptables:nat"]["TSKS_POSTROUTING"], [["-s", "192.168.50.0/24", "-o", "tailscale0", "-j", "MASQUERADE"]])
         self.assertEqual(fw["iptables:nat"]["TSKS_PREROUTING"], [["-i", "tailscale0", "-d", "100.64.2.3/32", "-j", "DNAT", "--to-destination", "192.168.50.1"]])
@@ -821,32 +827,6 @@ class BackendTests(unittest.TestCase):
         self.assertTrue(self.calls("cru"))
         self.assertTrue(self.calls("iptables"))
 
-    def test_restore_readiness_rejects_bad_state_and_allows_known_offline_profile(self):
-        for state in ("Running", "Starting", "Stopped", "NeedsLogin", "NeedsMachineAuth"):
-            with self.subTest(state=state):
-                self.write("status.json", dict(self.status, backend_state=state))
-                self.shell("ts_restore_ready")
-        offline = dict(self.status, backend_state="NoState", online=None, health_available=True)
-        self.write("status.json", offline)
-        self.shell("ts_restore_ready")
-        for delta in ({"health_codes": ["state-store-health"]}, {"have_node_key": False},
-                      {"want_running": False}, {"logged_out": True}, {"health_available": False},
-                      {"backend_state": "UnknownState"}):
-            with self.subTest(delta=delta):
-                self.write("status.json", dict(offline, **delta))
-                self.assertNotEqual(self.shell("sleep() { :; }; ts_restore_ready", check=False).returncode, 0)
-        self.write("status.json", dict(self.status, health_codes=["state-store-health"]))
-        self.assertNotEqual(self.shell("ts_restore_ready", check=False).returncode, 0)
-        self.assertEqual(self.calls("tailscale"), [])
-        self.assertFalse(any(args[0] == "connect" for args in self.calls("tsks-helper")))
-
-    def test_restore_readiness_resamples_transient_api_or_lifecycle(self):
-        self.write("status-queue.json", [None, dict(self.status, backend_state="NoState", have_node_key=None), self.status])
-        self.shell("sleep() { :; }; ts_restore_ready")
-        self.assertEqual(self.read("status-queue.json"), [])
-        self.assertEqual(self.calls("tailscale"), [])
-        self.assertFalse(any(args[0] == "connect" for args in self.calls("tsks-helper")))
-
     def test_dns_setting_is_applied_for_new_and_existing_identities(self):
         for have_key in (False, True):
             for setting in ("0", "1"):
@@ -1082,6 +1062,8 @@ class BackendTests(unittest.TestCase):
             self.shell("ts_lock; ts_start; ts_unlock")
             self.shell("ts_pid_alive; ts_lock; ts_unlock")
             self.assertIn("mock daemon started", (self.run / "daemon.log").read_text())
+            self.assertEqual(self.calls("tailscaled")[0], ["--state=" + str(self.ks / "configs/tailscale/tailscaled.state"),
+                                                         "--socket=" + str(self.run / "tailscaled.sock"), "--port=22893"])
             self.assertTrue((self.run / "logger.pid").exists())
             self.assertEqual((self.run / "daemon.pipe").stat().st_mode & 0o777, 0o600)
             self.assertIn(["fifo", str(self.run / "daemon.pipe")], self.calls("tsks-helper"))
@@ -1238,7 +1220,7 @@ class BackendTests(unittest.TestCase):
         (self.ks / "tailscale/current/descriptor.json").write_text('{"version":"1.102.4"}')
         (self.ks / "tailscale/available.json").write_text('{"version":"1.104.0"}')
         status = json.loads(self.entry("tailscale_fettle").stdout)
-        self.assertEqual(status["core"], {"installed": "1.102.4", "installed_build": "", "available": "", "available_build": "", "update_available": False, "previous": "", "previous_build": "", "can_rollback": False, "can_cleanup": False, "keep_previous": True})
+        self.assertEqual(status["core"], {"installed": "1.102.4", "installed_build": "", "available": "", "available_build": "", "update_available": False, "previous": "", "previous_build": "", "can_rollback": False, "can_cleanup": False, "keep_previous": True, "arch": ""})
         self.assertEqual(status["health_messages"], ['safe "quoted" message\nnext line'])
         self.entry("tailscale_fettle", "123456789012345")
         self.assertEqual(self.read("reply.json")["plugin_version"], (ROOT / "VERSION").read_text().strip())
@@ -1271,7 +1253,7 @@ class BackendTests(unittest.TestCase):
                 self.assertEqual(core, dict(installed="1.104.1", installed_build="r1", available="1.104.1",
                                             available_build=build, update_available=expected,
                                             previous="1.102.4", previous_build="legacy", can_rollback=True,
-                                            can_cleanup=True, keep_previous=True))
+                                            can_cleanup=True, keep_previous=True, arch="arm"))
         # The retention choice is reported as saved; an unreadable value keeps the old core.
         for saved, expected in (("0", False), ("1", True), ("yes", True)):
             with self.subTest(saved=saved):
@@ -1532,8 +1514,10 @@ class BackendTests(unittest.TestCase):
 
     def test_snapshot_argument_count_must_match_snapshot_width(self):
         original = self.read("config.json")
-        for args in (("000000000",), ("0000000000",), ("0000000", ""), ("000000000", "", "extra"),
-                     ("0000000000", "", "extra")):
+        # A snapshot with the route list may carry one more argument, the port.
+        for args in (("000000000",), ("0000000000",), ("0000000", ""), ("0000000", "", "30000"),
+                     ("000000000", "b64.", "30000", "extra"), ("0000000000", "b64.", "30000", "extra"),
+                     ("000000000000", "b64.", "30000", "extra")):
             with self.subTest(args=args):
                 self.assertNotEqual(self.entry("tailscale_config", "212", "web_submit", *args, check=False).returncode, 0)
                 self.assertEqual(self.read("reply.json"), {"accepted": False, "error": "invalid_config_snapshot"})
@@ -2076,23 +2060,6 @@ class BackendTests(unittest.TestCase):
         self.assertIn(["-j", "TSKS_FORWARD"], fw["ip6tables:filter"]["FORWARD"])
         self.assertEqual(self.events(), "")
 
-    def test_restoring_an_older_release_applies_only_the_rules_it_manages(self):
-        # A failed install restores a release that may predate IPv6
-        # masquerading and the LAN policy rules; it could never remove them.
-        self.write("lan6.json", {"br0": ["2001:db8:1:2::1/64"]})
-        self.write("config.json", {"tailscale_enable": "1", "tailscale_accept_routes_lan": "0"})
-        self.shell("ts_firewall_apply")
-        self.shell("ts_stop >/dev/null")
-        for nat6 in (False, True):
-            with self.subTest(nat6_missing=nat6):
-                self.write("nat6-missing.json", nat6)
-                self.shell("TS_RESTORED=1; ts_firewall_apply")
-                fw = self.read("firewall.json")
-                self.assertEqual(self.ip_rules(), {"-4": [], "-6": []})
-                self.assertNotIn("TSKS_POSTROUTING", fw.get("ip6tables:nat", {}))
-                self.assertEqual(fw["iptables:nat"]["TSKS_POSTROUTING"], [["-s", "192.168.50.0/24", "-o", "tailscale0", "-j", "MASQUERADE"]])
-                self.assertNotIn("路由规则设置失败", self.events())
-
     def test_routing_rule_failure_is_reported_without_failing_the_apply(self):
         self.write("config.json", {"tailscale_enable": "1", "tailscale_accept_routes_lan": "0"})
         self.write("ip-rule-fail.json", "goto")
@@ -2172,12 +2139,12 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.recoveries(), 0)
 
     def test_direct_protocols_leave_lan_traffic_to_remote_routes_unchanged(self):
-        # 直连协议 only filters the router's own UDP 41641 to and from peers.
+        # 直连协议 only filters the router's own UDP port to and from peers.
         # The LAN rules depend on the remote-route settings alone.
         self.write("lan6.json", {"br0": ["2001:db8:1:2::1/64"]})
         self.with_tailscale_rules()
         base = self.ip_rules()
-        drops = [["-p", "udp", "--dport", "41641", "-j", "DROP"]], [["-p", "udp", "--sport", "41641", "-j", "DROP"]]
+        drops = [["-p", "udp", "--dport", "22893", "-j", "DROP"]], [["-p", "udp", "--sport", "22893", "-j", "DROP"]]
         for ipv4 in "01":
             for ipv6 in "01":
                 for accept in "01":
@@ -2333,6 +2300,171 @@ class BackendTests(unittest.TestCase):
                 (self.run / "appc-periodic").write_text("at=20000\nlearned=1\nnotice=\n")
                 self.entry("tailscale_config", "250", "web_submit", bits, routes_wire(""))
                 self.assertEqual((self.run / "appc-periodic").exists(), kept)
+
+    # UDP port: tailscale_port, sent as a fourth web_submit argument only when changed.
+    def test_port_setting_is_validated_without_evaluation(self):
+        payload = "$(touch " + str(self.base / "pwned") + ")"
+        for value, valid in (("", True), ("22893", True), ("1024", True), ("65535", True), ("41641", True),
+                             ("1023", False), ("65536", False), ("0", False), ("022893", False), (" 22893", False),
+                             ("2e4", False), ("-1", False), ("99999999999999999999", False), (payload, False)):
+            with self.subTest(value=value):
+                config = {"tailscale_enable": "1"}
+                if value:
+                    config["tailscale_port"] = value
+                self.write("config.json", config)
+                result = self.shell('ts_config_read && printf "%s" "$PORT"', check=False)
+                if valid:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, value or "22893")
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.base / "pwned").exists())
+
+    def test_direct_protocol_rules_follow_the_configured_port(self):
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_port": "41641", "tailscale_ipv4_enable": "0", "tailscale_ipv6_enable": "0"})
+        self.shell("ts_firewall_apply")
+        fw = self.read("firewall.json")
+        for binary in ("iptables", "ip6tables"):
+            self.assertEqual(fw[binary + ":filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "41641", "-j", "DROP"]])
+            self.assertEqual(fw[binary + ":filter"]["TSKS_OUTPUT"], [["-p", "udp", "--sport", "41641", "-j", "DROP"]])
+        # A new port replaces the old rules on the next apply.
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_port": "30000", "tailscale_ipv4_enable": "0", "tailscale_ipv6_enable": "1"})
+        self.shell("ts_firewall_apply")
+        fw = self.read("firewall.json")
+        self.assertEqual(fw["iptables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "30000", "-j", "DROP"]])
+        self.assertEqual(fw["ip6tables:filter"]["TSKS_INPUT"], [])
+
+    def test_daemon_start_reports_a_port_another_program_holds(self):
+        # IPv4 direct connections off: the rules would cut off the program
+        # holding the port, while tailscaled listens on a random one.
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_port": "30000", "tailscale_ipv4_enable": "0"})
+        self.write("udp-busy.json", ["30000"])
+        self.env["MOCK_DAEMON"] = "1"
+        try:
+            self.shell("ts_lock; ts_start; ts_unlock")
+            self.assertIn("UDP 端口 30000 的 IPv4 和 IPv6 已被其他程序占用，Tailscale 在 IPv4 和 IPv6 上会改用随机端口，「直连协议」对它暂时不起作用；请在插件页面换一个端口", self.events())
+            self.assertIn("--port=30000", self.calls("tailscaled")[0])
+            fw = self.read("firewall.json")
+            self.assertEqual((fw["iptables:filter"]["TSKS_INPUT"], fw["iptables:filter"]["TSKS_OUTPUT"]), ([], []))
+            # The minute task's reapplication leaves the taken port alone too.
+            self.shell("ts_firewall_apply")
+            self.assertEqual(self.read("firewall.json")["iptables:filter"]["TSKS_INPUT"], [])
+            # Once the port is free again, the next start filters it.
+            self.write("udp-busy.json", [])
+            self.shell("ts_lock; ts_stop; ts_unlock")
+            self.assertFalse((self.run / "port-taken").exists())
+            self.shell("ts_lock; ts_start; ts_unlock")
+            self.assertEqual(self.read("firewall.json")["iptables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "30000", "-j", "DROP"]])
+        finally:
+            pidfile = self.run / "tailscaled.pid"
+            if pidfile.exists():
+                try:os.kill(int(pidfile.read_text()), 15)
+                except ProcessLookupError:pass
+
+    def test_a_port_taken_in_one_family_keeps_the_other_family_filtered(self):
+        # tailscaled binds each family on its own: IPv4 still gets the port.
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_port": "30000", "tailscale_ipv4_enable": "0", "tailscale_ipv6_enable": "0"})
+        self.write("udp-busy.json", {"30000": "ipv6"})
+        self.env["MOCK_DAEMON"] = "1"
+        try:
+            self.shell("ts_lock; ts_start; ts_unlock")
+            self.assertIn("UDP 端口 30000 的 IPv6 已被其他程序占用", self.events())
+            fw = self.read("firewall.json")
+            self.assertEqual(fw["iptables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "30000", "-j", "DROP"]])
+            self.assertEqual(fw["ip6tables:filter"]["TSKS_INPUT"], [])
+            # A marker for another port does not count.
+            (self.run / "port-taken").write_text("41641 ipv4 ipv6\n")
+            self.shell("ts_firewall_apply")
+            self.assertEqual(self.read("firewall.json")["ip6tables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "30000", "-j", "DROP"]])
+        finally:
+            pidfile = self.run / "tailscaled.pid"
+            if pidfile.exists():
+                try:os.kill(int(pidfile.read_text()), 15)
+                except ProcessLookupError:pass
+
+    def test_submission_saves_a_changed_port_under_lock(self):
+        self.env["REQUIRE_CONFIG_LOCK"] = "1"
+        self.entry("tailscale_config", "260", "web_submit", "010101011101", routes_wire(""), "41641")
+        self.assertEqual(self.read("config.json")["tailscale_port"], "41641")
+        self.assertEqual(json.loads((self.web / "tailscale3_260.json").read_text())["state"], "success")
+        # Nine- and ten-bit snapshots may carry the port too.
+        for bits, port in (("010101011", "30000"), ("0101010111", "30001")):
+            with self.subTest(bits=bits):
+                self.entry("tailscale_config", "261", "web_submit", bits, routes_wire(""), port)
+                self.assertEqual(self.read("config.json")["tailscale_port"], port)
+
+    def test_submissions_without_a_port_keep_it(self):
+        for args in (("0101010",), ("010101011", routes_wire("")), ("0101010111", routes_wire("")), ("010101011101", routes_wire(""))):
+            with self.subTest(width=len(args[0])):
+                self.write("config.json", {"tailscale_enable": "0", "tailscale_port": "41641"})
+                self.entry("tailscale_config", "262", "web_submit", *args)
+                self.assertEqual(self.read("config.json")["tailscale_port"], "41641")
+
+    def test_invalid_port_submissions_are_rejected_before_any_write(self):
+        original = {"tailscale_enable": "0", "tailscale_port": "41641"}
+        for port in ("1023", "65536", "022893", "abc", " 30000", "$(id)"):
+            with self.subTest(port=port):
+                self.write("config.json", original)
+                self.assertNotEqual(self.entry("tailscale_config", "263", "web_submit", "010101011101", routes_wire(""), port, check=False).returncode, 0)
+                self.assertEqual(self.read("reply.json"), {"accepted": False, "error": "invalid_port"})
+                self.assertEqual(self.read("config.json"), original)
+                self.assertFalse((self.web / "tailscale3_263.json").exists())
+        # A seven-bit snapshot never carries more than itself.
+        self.assertNotEqual(self.entry("tailscale_config", "264", "web_submit", "0101010", "30000", check=False).returncode, 0)
+        self.assertEqual(self.read("reply.json"), {"accepted": False, "error": "invalid_config_snapshot"})
+        self.assertNotEqual(self.entry("tailscale_config", "265", "web_submit", "010101011101", routes_wire(""), "30000", "extra", check=False).returncode, 0)
+        self.assertEqual(self.read("reply.json"), {"accepted": False, "error": "invalid_config_snapshot"})
+        self.assertEqual(self.read("config.json"), original)
+
+    def test_a_taken_port_is_refused_only_when_it_changes(self):
+        original = {"tailscale_enable": "0", "tailscale_port": "41641", "tailscale_exit_node": "0"}
+        self.write("config.json", original)
+        self.write("udp-busy.json", {"30000": "ipv6", "41641": "ipv4 ipv6"})
+        self.assertNotEqual(self.entry("tailscale_config", "266", "web_submit", "010001011101", routes_wire(""), "30000", check=False).returncode, 0)
+        job = json.loads((self.web / "tailscale3_266.json").read_text())
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["message"], "UDP 端口 30000 已被其他程序占用，未应用设置；请换一个端口")
+        self.assertEqual(self.read("config.json"), original)
+        # The current port is held by the service itself: no check.
+        self.entry("tailscale_config", "267", "web_submit", "010001011101", routes_wire(""), "41641")
+        self.assertEqual(self.read("config.json")["tailscale_exit_node"], "1")
+        # A check that gives no answer does not count as a free port.
+        self.write("config.json", original)
+        self.write("udp-error.json", ["30002"])
+        self.assertNotEqual(self.entry("tailscale_config", "269", "web_submit", "010001011101", routes_wire(""), "30002", check=False).returncode, 0)
+        job = json.loads((self.web / "tailscale3_269.json").read_text())
+        self.assertEqual(job["message"], "无法检查 UDP 端口 30002 是否被占用，未应用设置；请稍后重试")
+        self.assertEqual(self.read("config.json"), original)
+
+    def test_a_port_with_trailing_whitespace_is_invalid(self):
+        for value in ("30000\n", "30000 ", "30000\t"):
+            with self.subTest(value=value):
+                self.write("config.json", {"tailscale_enable": "1", "tailscale_port": value})
+                self.assertNotEqual(self.shell("ts_config_read", check=False).returncode, 0)
+
+    def test_a_failed_apply_restores_the_previous_port_exactly(self):
+        for saved in (None, "41641", "bad", "bad\n"):
+            with self.subTest(saved=saved):
+                config = {"tailscale_enable": "0", "tailscale_app_connector": "0"}
+                if saved is not None:
+                    config["tailscale_port"] = saved
+                self.write("config.json", config)
+                result = self.shell('ts_pid_alive() { return 1; }; ts_restart() { return 1; }; ts_stop() { return 0; }; '
+                                    'ID=268; ts_mutation web_submit 100000000101 b64. 30000', check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.read("config.json"), config)
+                self.assertFalse((self.run / "config.port.previous").exists())
+
+    def test_status_reports_the_architecture_of_the_installed_core(self):
+        for arch, expected in (("arm64", "arm64"), ("arm", "arm"), ("mips", ""), (None, "")):
+            with self.subTest(arch=arch):
+                descriptor = {"version": "1.104.7", "build": "r2"}
+                if arch:
+                    descriptor["arch"] = arch
+                (self.ks / "tailscale/current/descriptor.json").write_text(json.dumps(descriptor))
+                status = json.loads(self.shell("ts_status_json").stdout)
+                self.assertEqual(status["core"]["arch"], expected)
+                self.assertEqual(status["plugin_version"], (ROOT / "VERSION").read_text().strip())
 
 
 if __name__ == "__main__":
