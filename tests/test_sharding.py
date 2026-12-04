@@ -98,7 +98,9 @@ class ShardTests(unittest.TestCase):
             (tests / "durations.json").write_text(json.dumps({"unit": {f"test_even.T.test_{i}": 10.0 for i in range(9)}}))
             for env, prefix in (({}, "Warning: "), ({"GITHUB_ACTIONS": "true"}, "::warning title=Test shards::")):
                 command = [sys.executable, str(ROOT / "tools/run_tests.py"), "-s", str(tests), "--durations", "", "--shard", "1/2"]
-                environment = {**__import__("os").environ, **env}
+                # The runner's own GITHUB_ACTIONS must not decide the plain case.
+                environment = {key: value for key, value in __import__("os").environ.items() if key != "GITHUB_ACTIONS"}
+                environment.update(env)
                 listing = subprocess.run(command + ["--list"], capture_output=True, text=True, timeout=60, check=True, env=environment)
                 self.assertEqual(sorted(listing.stdout.split()), [f"test_even.T.test_{i}" for i in (0, 2, 4, 6, 8)])
                 ran = subprocess.run(command, capture_output=True, text=True, timeout=60, check=True, env=environment)
