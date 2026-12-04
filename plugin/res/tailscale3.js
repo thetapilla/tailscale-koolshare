@@ -7,11 +7,11 @@
     var $ = options.$, doc = options.document, clock = options.now || function () { return Date.now(); };
     var later = options.setTimeout || setTimeout, cancel = options.clearTimeout || clearTimeout;
     var storage = options.storage, ask = options.confirm || function () { return true; };
-    var keys = ['tailscale_enable', 'tailscale_ipv4_enable', 'tailscale_ipv6_enable', 'tailscale_advertise_routes', 'tailscale_accept_routes', 'tailscale_exit_node', 'tailscale_watchdog_enable', 'tailscale_accept_dns', 'tailscale_custom_routes_enable', 'tailscale_app_connector', 'tailscale_accept_routes_lan', 'tailscale_app_connector_periodic'];
+    var keys = ['tailscale_enable', 'tailscale_ipv4_enable', 'tailscale_ipv6_enable', 'tailscale_advertise_routes', 'tailscale_accept_routes', 'tailscale_exit_node', 'tailscale_watchdog_enable', 'tailscale_accept_dns', 'tailscale_custom_routes_enable', 'tailscale_app_connector', 'tailscale_accept_routes_lan', 'tailscale_app_connector_periodic', 'tailscale_proxy_compat', 'tailscale_relay_enable'];
     // An unset key reads as the backend's default. The installer writes the
-    // other defaults; this one is on, so an unset value must not read as off.
-    var defaults = { tailscale_accept_routes_lan: '1' };
-    var draftPattern = /^(?:[01]{7}|[01]{9}|[01]{10}|[01]{12})$/;
+    // other defaults; these are on, so an unset value must not read as off.
+    var defaults = { tailscale_accept_routes_lan: '1', tailscale_proxy_compat: '1' };
+    var draftPattern = /^(?:[01]{7}|[01]{9}|[01]{10}|[01]{12}|[01]{14})$/;
     var buttons = ['apply_settings', 'core_check', 'core_update', 'core_rollback', 'core_cleanup', 'run_status', 'run_netcheck', 'run_diagnostics'];
     // Software-center httpdb accepts request IDs of at most eight digits.
     var maxRequestId = 99999999, lastId = Math.floor(Math.random() * maxRequestId), timer = null, xhr = null;
@@ -30,6 +30,7 @@
     // The port is sent only when it changed; portDrafted marks a value typed
     // on this page or restored from an unfinished task, which a config read keeps.
     var portDefault = '22893', baselinePort = portDefault, portDrafted = false;
+    var relayPortDefault = '22913', baselineRelayPort = relayPortDefault, relayPortDrafted = false;
     var connectorKnown = false, connectorDraft = false;
 
     function node(id) { return doc.getElementById(id); }
@@ -93,6 +94,8 @@
             invalid_configuration: '已保存的设置无效，请检查设置后重新应用。',
             invalid_custom_routes: '自定义网段无效，请检查标出的条目后重新应用。',
             invalid_port: 'UDP 端口无效，请填写 1024–65535 之间的整数。',
+            invalid_relay_port: '中继端口无效，请填写 1024–65535 之间的整数。',
+            relay_port_conflict: '中继端口不能与 UDP 端口相同，请换一个端口。',
             local_api_unavailable: '暂时无法读取本机服务状态；请查看运行状态或生成诊断摘要。'
         };
         return labels[code] || (code ? '操作返回错误：' + code + '。请查看操作日志。' : '请查看操作日志，确认详情后重试。');
@@ -114,7 +117,19 @@
         if (el) { if (bad) { el.setAttribute('aria-invalid', 'true'); } else { el.removeAttribute('aria-invalid'); } }
         return !bad;
     }
-    function isDirty() { return snapshot() !== baseline || routesDraft() !== baselineRoutes || portDraft() !== baselinePort; }
+    function relayPortDraft() { return node('tailscale_relay_port') ? node('tailscale_relay_port').value.trim() : baselineRelayPort; }
+    function relayPortHint() {
+        // The relay cannot share the UDP port; a relay that is off uses none.
+        var el = node('tailscale_relay_port'), value = relayPortDraft(), relay = node('tailscale_relay_enable');
+        var message = !validPort(value) ? '请填写 1024–65535 之间的整数。' :
+            relay && relay.checked && value === portDraft() ? '不能与 UDP 端口相同。' : '';
+        text('tailscale_relay_port_hint', message);
+        if (el) { if (message) { el.setAttribute('aria-invalid', 'true'); } else { el.removeAttribute('aria-invalid'); } }
+        return !message;
+    }
+    function isDirty() {
+        return snapshot() !== baseline || routesDraft() !== baselineRoutes || portDraft() !== baselinePort || relayPortDraft() !== baselineRelayPort;
+    }
     function routesDraft() {
         return routeRows.map(function (item) { return item.input.value.trim(); }).filter(Boolean).join(',');
     }
@@ -194,6 +209,9 @@
         if (typeof task.port === 'string' && /^[0-9]{1,5}$/.test(task.port) && node('tailscale_port')) {
             node('tailscale_port').value = task.port; portDrafted = true;
         }
+        if (typeof task.relayPort === 'string' && /^[0-9]{1,5}$/.test(task.relayPort) && node('tailscale_relay_port')) {
+            node('tailscale_relay_port').value = task.relayPort; relayPortDrafted = true;
+        }
         dirty = true;
     }
     function activeTask() { return pending || submitted || job; }
@@ -225,6 +243,9 @@
         // connector also need its value: a nine-bit submission cannot carry them.
         node('tailscale_accept_routes_lan').disabled = locked || !full || !node('tailscale_accept_routes').checked;
         node('tailscale_app_connector_periodic').disabled = locked || !full || !node('tailscale_app_connector').checked;
+        ['tailscale_proxy_compat', 'tailscale_relay_enable', 'tailscale_relay_port'].forEach(function (key) {
+            if (node(key)) { node(key).disabled = locked || !full; }
+        });
         visible('app_connector_migration', configReady && !full);
         routeRows.forEach(function (item) { item.input.disabled = locked; item.button.disabled = locked; });
         if (node('tailscale_port')) { node('tailscale_port').disabled = locked; }
@@ -298,9 +319,12 @@
             // is shown as it is, to be corrected.
             baselinePort = plain(data.tailscale_port, 16) || portDefault;
             if (node('tailscale_port') && (!dirty || !portDrafted)) { node('tailscale_port').value = baselinePort; }
-            if (!dirty) { portDrafted = false; }
+            baselineRelayPort = plain(data.tailscale_relay_port, 16) || relayPortDefault;
+            if (node('tailscale_relay_port') && (!dirty || !relayPortDrafted)) { node('tailscale_relay_port').value = baselineRelayPort; }
+            if (!dirty) { portDrafted = false; relayPortDrafted = false; }
             dirty = isDirty();
             portHint();
+            relayPortHint();
             configReady = true;
             configDue = Infinity;
             configNotice = '';
@@ -371,6 +395,8 @@
             visible('routes_status', true);
         } else { visible('routes_status', false); }
         renderConnector(data, changing);
+        renderCompat(data, changing);
+        renderRelay(data, changing);
         text('health_messages', health);
         visible('health_row', !!health);
         statusNotice = statusReadNotice || (data.error && !(data.error === 'local_api_unavailable' && (data.enabled === false || changing || refreshingStatus)) ? errorMessage(data.error) : '');
@@ -381,6 +407,31 @@
         }
         visible('auth_link', !!auth);
         controls();
+    }
+    function renderCompat(data, changing) {
+        var compat = data.proxy_compat && typeof data.proxy_compat === 'object' ? data.proxy_compat : {};
+        var mark = compat.src_valid_mark, notes = [];
+        notes.push(mark === 0 || mark === 1 ? '内核参数 src_valid_mark 当前为 ' + mark : '暂时无法读取内核参数 src_valid_mark');
+        if (compat.enabled === true && compat.supported === false) {
+            notes.push('当前核心不支持兼容模式，需要 1.106 或更新的核心');
+        } else if (compat.enabled === true && mark === 1 && data.enabled === true && !changing && !refreshingStatus) {
+            notes.push('兼容模式没有生效：参数被改回了 1，重新应用设置后恢复');
+        }
+        text('proxy_compat_state', notes.join('；'));
+    }
+    function renderRelay(data, changing) {
+        var relay = data.relay && typeof data.relay === 'object' ? data.relay : {}, message = '';
+        if (relay.enabled === true && !changing && !refreshingStatus) {
+            if (relay.supported === false) {
+                message = '当前核心不支持对等中继，需要 1.86 或更新的核心';
+            } else if (relay.listening === true && typeof relay.port === 'number') {
+                message = '正在监听 UDP 端口 ' + relay.port + (typeof relay.sessions === 'number' ? '，当前中继会话 ' + relay.sessions + ' 个' : '');
+            } else if (relay.listening === false && data.enabled === true && data.backend_state === 'Running') {
+                message = '中继没有在监听；端口可能被其他程序占用，请查看操作日志或生成诊断摘要';
+            }
+        }
+        text('relay_status', message);
+        visible('relay_status', !!message);
     }
     function readStatus() {
         rpc('tailscale_fettle', [], '', null, function (error, response) {
@@ -475,7 +526,7 @@
     }
     function beginJob(action, uncertain) {
         job = { id: action.id, title: action.title, method: action.method, intent: action.intent, targetEnabled: action.targetEnabled,
-            draft: action.draft, routes: action.routes, port: action.port, phase: action.phase || 'accepted', confirmed: !uncertain,
+            draft: action.draft, routes: action.routes, port: action.port, relayPort: action.relayPort, phase: action.phase || 'accepted', confirmed: !uncertain,
             startedAt: typeof action.startedAt === 'number' && action.startedAt <= clock() ? action.startedAt : clock(),
             reloadConfig: action.reloadConfig === true || action.method === 'tailscale_config' };
         jobStarted = job.startedAt;
@@ -624,10 +675,12 @@
         if (method === 'tailscale_config') {
             pending.draft = params[1];
             pending.routes = routesDraft();
-            // A port the submission leaves out is the saved one: after a
-            // failure the page reads it again instead of keeping its own.
-            portDrafted = params.length > 3;
+            // A port the submission leaves out, or sends as "-", is the saved
+            // one: after a failure the page reads it again instead of keeping its own.
+            portDrafted = params.length > 3 && params[3] !== '-';
             if (portDrafted) { pending.port = params[3]; }
+            relayPortDrafted = params.length > 4;
+            if (relayPortDrafted) { pending.relayPort = params[4]; }
             pending.targetEnabled = params[1].charAt(0) === '1';
             pending.intent = baseline.charAt(0) === params[1].charAt(0) ? 'apply' : pending.targetEnabled ? 'start' : 'stop';
         } else if (method === 'tailscale_core') { pending.intent = params[0]; }
@@ -648,20 +701,26 @@
         return true;
     }
     function apply() {
-        var bits, params, port = portDraft();
+        var bits, params, port = portDraft(), relayPort = relayPortDraft(), full = connectorKnown || connectorDraft;
         if (busy || !configReady) { return false; }
-        if (!portHint()) { controls(); return false; }
+        // Without the connector's value the relay settings cannot be sent.
+        if (!portHint() || (full && !relayPortHint())) { controls(); return false; }
         // httpdb writes fields before dispatch. Keep the snapshot in params so
         // only the locked backend operation can change persisted settings.
         // An upgrade may leave the connector setting unset until the daemon can
         // report its existing preference. A nine-bit request preserves it, and
         // the settings after it, meanwhile.
-        bits = snapshot().slice(0, connectorKnown || connectorDraft ? keys.length : 9);
+        bits = snapshot().slice(0, full ? keys.length : 9);
         clearRouteErrors();
         params = ['web_submit', bits, routesWire(routesDraft())];
         // Only a changed port is sent: an unchanged one stays as saved, even
-        // if another page changed it meanwhile.
+        // if another page changed it meanwhile. "-" keeps the UDP port when
+        // only the relay port changed.
         if (port !== baselinePort) { params.push(port); }
+        if (full && relayPort !== baselineRelayPort) {
+            if (params.length === 3) { params.push('-'); }
+            params.push(relayPort);
+        }
         return action('tailscale_config', params, '应用设置', {});
     }
     function bind(id, event, callback) { if (node(id)) { $(node(id)).on(event, callback); } }
@@ -675,10 +734,14 @@
             bind(key, 'change', function () {
                 if (key === 'tailscale_app_connector' && !busy && configReady) { connectorDraft = true; }
                 draftChanged();
+                // Whether the relay port conflicts depends on the relay switch.
+                if (key === 'tailscale_relay_enable') { relayPortHint(); }
             });
         });
-        bind('tailscale_port', 'input', function () { portDrafted = true; draftChanged(); portHint(); });
-        bind('tailscale_port', 'change', function () { portDrafted = true; draftChanged(); portHint(); });
+        bind('tailscale_port', 'input', function () { portDrafted = true; draftChanged(); portHint(); relayPortHint(); });
+        bind('tailscale_port', 'change', function () { portDrafted = true; draftChanged(); portHint(); relayPortHint(); });
+        bind('tailscale_relay_port', 'input', function () { relayPortDrafted = true; draftChanged(); relayPortHint(); });
+        bind('tailscale_relay_port', 'change', function () { relayPortDrafted = true; draftChanged(); relayPortHint(); });
         bind('custom_routes_add', 'click', function () {
             if (busy || !configReady || routeRows.length >= 32) { return; }
             addRoute(''); draftChanged();
@@ -721,7 +784,7 @@
                 restoreDraft(saved);
             }
             beginJob({ id: String(saved.id), title: plain(saved.title) || '上次操作', method: plain(saved.method),
-                intent: plain(saved.intent), targetEnabled: saved.targetEnabled === true, draft: saved.draft, routes: saved.routes, port: saved.port,
+                intent: plain(saved.intent), targetEnabled: saved.targetEnabled === true, draft: saved.draft, routes: saved.routes, port: saved.port, relayPort: saved.relayPort,
                 phase: 'confirming', startedAt: saved.startedAt, reloadConfig: saved.reloadConfig === true }, true);
         }
         controls();

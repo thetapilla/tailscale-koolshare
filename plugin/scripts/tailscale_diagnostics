@@ -11,16 +11,43 @@ ts_reply "{\"accepted\":true,\"job_id\":\"$TS_JOB\"}"
 # history. Read it before the summary starts; the summary is not an event.
 TS_EVENTS=0
 events=$(tail -n 20 "$RUN/events.log" 2>/dev/null) || events=
-ts_status_file "$RUN/diagnostics.json"
+rm -f "$RUN/diagnostics.json"
 ts_job_log 'Tailscale 诊断摘要'
-for field in version version_long backend_state online monitoring_available health_available health_codes health_messages; do
-    value=$(ts_get "$RUN/diagnostics.json" "$field")
+fields='version version_long backend_state online monitoring_available health_available health_codes health_messages'
+for field in $fields; do eval "$field="; done
+arch=未知
+relay_core= relay_listening= relay_sessions=
+# One helper start samples LocalAPI and reads every field; a missing one is
+# logged as empty.
+ts_status_vars "$RUN/diagnostics.json" version=version version_long=version_long backend_state=backend_state \
+        online=online monitoring_available=monitoring_available health_available=health_available \
+        health_codes=health_codes health_messages=health_messages relay_core=relay.port \
+        relay_listening=relay.listening relay_sessions=relay.sessions \
+    @"$DATA/current/descriptor.json" arch=arch ||
+    ts_vars @"$DATA/current/descriptor.json" arch=arch || :
+for field in $fields; do
+    eval "value=\$$field"
     ts_job_log "$field: $value"
 done
 ts_job_log "Linux 内核：$(uname -r)，架构 $(uname -m)"
-arch=$(ts_get "$DATA/current/descriptor.json" arch) || arch=未知
 port=$(ts_read_port) || port=设置无效
 ts_job_log "核心架构：${arch}；UDP 端口：${port}"
+# The compatibility mode's setting and the kernel values it concerns: a
+# transparent proxy's packets pass reverse-path filtering only with
+# src_valid_mark 0.
+compat=$(ts_read_bool tailscale_proxy_compat 1) || compat=设置无效
+case $compat in 1) compat=开启;; 0) compat=关闭;; esac
+svm=$(ts_sysctl net/ipv4/conf/all/src_valid_mark) || svm=读取失败
+rpf=$(ts_sysctl net/ipv4/conf/all/rp_filter) || rpf=读取失败
+ts_job_log "透明代理兼容模式：${compat}；内核参数 src_valid_mark：${svm}，rp_filter：${rpf}"
+relay=$(ts_read_bool tailscale_relay_enable 0) || relay=设置无效
+case $relay in 1) relay=开启;; 0) relay=关闭;; esac
+relay_port=$(ts_read_port tailscale_relay_port "$TS_DEFAULT_RELAY_PORT") || relay_port=设置无效
+# Without a sample nothing is known about the core's relay.
+case $relay_core in ''|null) if [ "$relay_listening" = false ]; then relay_core=未设置; else relay_core=未知; fi;; esac
+case $relay_listening in true) relay_listening=是;; false) relay_listening=否;; *) relay_listening=未知;; esac
+case $relay_sessions in ''|null) relay_sessions=未知;; esac
+ts_job_log "对等中继：${relay}，端口 ${relay_port}；核心的中继端口：${relay_core}，正在监听：${relay_listening}，会话数：${relay_sessions}"
 ts_job_log "系统运行时间（秒）：$(awk '{print int($1)}' "$TSKS_PROC/uptime")"
 ts_job_log "可用内存：$(awk '/^MemAvailable:/ {print $2 " KiB"}' "$TSKS_PROC/meminfo")"
 ts_job_log "JFFS 可用空间：$(df -Pk "$DATA" | awk 'END {print $4 " KiB"}')"
@@ -28,7 +55,7 @@ ts_job_log '最近插件事件'
 if [ -z "$events" ]; then
     ts_job_log '无'
 else
-    printf '%s\n' "$events" | "$HELPER" log "$WEB/tailscale3_$TS_JOB.log" 65536 || \
+    printf '%s\n' "$events" | ts_job_stream 65536 || \
         ts_job_log '无法读取插件事件，请稍后重试'
 fi
 # The policy rules around tailscaled's show which way LAN traffic takes.
@@ -42,13 +69,18 @@ for family in -4 -6; do
     if [ -z "$rules" ]; then
         ts_job_log '无'
     else
-        printf '%s\n' "$rules" | "$HELPER" log "$WEB/tailscale3_$TS_JOB.log" 65536 || \
+        printf '%s\n' "$rules" | ts_job_stream 65536 || \
             ts_job_log '无法读取策略路由规则，请稍后重试'
     fi
 done
 if [ -f "$RUN/daemon.log" ] && [ ! -L "$RUN/daemon.log" ]; then
     ts_job_log '最近服务日志（已限制长度并隐藏识别到的凭据）'
-    tail -c 8192 "$RUN/daemon.log" | "$HELPER" log "$WEB/tailscale3_$TS_JOB.log" 65536 || \
+    tail -c 8192 "$RUN/daemon.log" | ts_job_stream 65536 || \
         ts_job_log '无法读取服务日志，请稍后重试'
+fi
+# The summary is the result: one whose log the page cannot show failed.
+if ! ts_job_publish; then
+    ts_job_write failed diagnostics '诊断摘要已生成，但无法显示，请稍后重试'
+    exit 1
 fi
 ts_job_write success complete '诊断摘要已生成，请查看下方日志'

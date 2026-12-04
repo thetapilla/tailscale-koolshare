@@ -213,6 +213,8 @@ sys.exit(7)
                 body = {"WantRunning": True, "LoggedOut": False, "AppConnector": {"Advertise": False}, "AdvertiseRoutes": []}
             elif self.path.startswith("/localapi/v0/watch-ipn-bus"):
                 body = {"Health": {"Warnings": {}}}
+            elif self.path == "/localapi/v0/derpmap":
+                body = {"Regions": {"1": {"RegionID": 1, "RegionCode": "fix", "RegionName": "Fixture Region"}}}
             else:
                 self.send_error(404)
                 return
@@ -359,7 +361,9 @@ sys.exit(7)
             _, pending = rpc("tailscale_job", ["999999"])
             assert pending["state"] == "unknown" and pending["operation_busy"] is True, pending
         job("tailscale_status")
-        job("tailscale_ncheck")
+        # The real helper summarizes the fixture's report with the DERP map's names.
+        summary = Path("/tmp/upload/tailscale3_" + job("tailscale_ncheck")["id"] + ".log").read_text()
+        assert "首选 DERP：Fixture Region（fix）" in summary and "公网地址 192.0.2.10（" in summary, summary
         job("tailscale_diagnostics")
         for operation in ("check", "update", "rollback"):
             job("tailscale_core", [operation], "failed")
@@ -384,6 +388,15 @@ sys.exit(7)
         assert config["tailscale_port"] == "30000", config
         _, bad_port = rpc("tailscale_config", ["web_submit", "011110111101", wire_routes(config["tailscale_custom_routes"]), "80"])
         assert bad_port == {"accepted": False, "error": "invalid_port"}, bad_port
+        # Fourteen bits add the compatibility mode and the relay. A changed
+        # relay port is the fifth parameter, after "-" for an unchanged UDP port.
+        job("tailscale_config", ["web_submit", "01111011110101", wire_routes(config["tailscale_custom_routes"]), "-", "30001"])
+        config = json.loads(request_http("/_api/tailscale_"))["result"][0]
+        assert (config["tailscale_proxy_compat"], config["tailscale_relay_enable"], config["tailscale_relay_port"],
+                config["tailscale_port"]) == ("0", "1", "30001", "30000"), config
+        for relay_port, error in (("80", "invalid_relay_port"), ("30000", "relay_port_conflict")):
+            _, refused = rpc("tailscale_config", ["web_submit", "01111011110101", wire_routes(config["tailscale_custom_routes"]), "-", relay_port])
+            assert refused == {"accepted": False, "error": error}, refused
         job("tailscale_config", ["web_submit", "0111101111", wire_routes(config["tailscale_custom_routes"])])
         assert json.loads(request_http("/_api/tailscale_"))["result"][0] == config
         job("tailscale_config", ["web_submit", "011110111", wire_routes(config["tailscale_custom_routes"])])
@@ -392,7 +405,8 @@ sys.exit(7)
         assert json.loads(request_http("/_api/tailscale_"))["result"][0] == config
         jobs_before = sorted(p.name for p in Path("/tmp/upload").glob("*.json"))
         for params in (["web_submit", "0111101111"], ["web_submit", "0111101", "b64."], ["web_submit", "0111101111", "b64.", "30000", "extra"],
-                       ["web_submit", "01111011110", "b64."]):
+                       ["web_submit", "01111011110", "b64."], ["web_submit", "01111011110101"], ["web_submit", "0111101111010", "b64."],
+                       ["web_submit", "01111011110101", "b64.", "-", "30001", "extra"]):
             _, invalid_snapshot = rpc("tailscale_config", params)
             assert invalid_snapshot == {"accepted": False, "error": "invalid_config_snapshot"}, invalid_snapshot
         assert sorted(p.name for p in Path("/tmp/upload").glob("*.json")) == jobs_before

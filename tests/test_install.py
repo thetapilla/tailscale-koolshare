@@ -32,6 +32,26 @@ def read(name,default):
     try:return json.loads((root/name).read_text())
     except FileNotFoundError:return default
 def write(name,data):(root/name).write_text(json.dumps(data))
+def json_vars(argv):
+    # Same values as json-get, as shell assignments.
+    import re
+    out=[];doc=None;selected=False
+    for arg in argv:
+        if arg.startswith('@'):
+            selected=True
+            try:doc=json.loads(Path(arg[1:]).read_text())
+            except (OSError,ValueError):doc=None
+            continue
+        name,sep,field=arg.partition('=')
+        if not selected or not sep or not field or re.fullmatch('[a-z][a-z0-9_]{0,31}',name) is None:sys.exit(2)
+        if doc is None:continue
+        try:
+            data=doc
+            for key in field.split('.'):data=data[key]
+        except (KeyError,TypeError):continue
+        text=(data if isinstance(data,str) else json.dumps(data)).rstrip('\n')
+        out.append(name+"='"+text.replace("'","'\\''")+"'\n")
+    return ''.join(out)
 with (root/'calls.jsonl').open('a') as f:f.write(json.dumps([name,args])+'\n')
 if name=='nvram':print(read('nvram.json',{}).get(args[1],''))
 elif name=='uname':print(read('machine.json','armv7l') if args==['-m'] else read('kernel.json','4.19.183'))
@@ -89,7 +109,13 @@ elif name=='tsks-helper':
             for key in args[2].split('.'):data=data[key]
             print(data if isinstance(data,str) else json.dumps(data))
         except (FileNotFoundError,KeyError,ValueError):sys.exit(1)
-    elif args[0]=='status':print(json.dumps({'ok':True}))
+    elif args[0]=='json-vars':
+        sys.stdout.write(json_vars(args[1:]))
+    elif args[0]=='status':
+        if '--vars' in args:
+            sample=Path(args[args.index('--vars')+1]);sample.write_text(json.dumps({'ok':True})+'\n')
+            sys.stdout.write(json_vars(['@'+str(sample)]+args[args.index('--vars')+2:]))
+        else:print(json.dumps({'ok':True}))
     elif args[0]=='version':
         digest=hashlib.sha256(Path(args[1]).read_bytes()).hexdigest()
         value=read('versions.json',{}).get(digest)
@@ -915,14 +941,16 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.registration(), {})
 
     def test_port_default_is_written_for_fresh_installs_and_upgrades_and_kept_when_set(self):
+        defaults = {'tailscale_port': '22893', 'tailscale_proxy_compat': '1', 'tailscale_relay_enable': '0', 'tailscale_relay_port': '22913'}
         self.install()
-        self.assertEqual(self.read('config.json')['tailscale_port'], '22893')
+        self.assertEqual({key: self.read('config.json')[key] for key in defaults}, defaults)
         shutil.rmtree(self.ks); self.ks.mkdir(); self.write('config.json', {})
         self.current(); self.install()
-        self.assertEqual(self.read('config.json')['tailscale_port'], '22893')
-        self.write('config.json', dict(self.read('config.json'), tailscale_port='41641'))
+        self.assertEqual({key: self.read('config.json')[key] for key in defaults}, defaults)
+        chosen = {'tailscale_port': '41641', 'tailscale_proxy_compat': '0', 'tailscale_relay_enable': '1', 'tailscale_relay_port': '30001'}
+        self.write('config.json', dict(self.read('config.json'), **chosen))
         self.install()
-        self.assertEqual(self.read('config.json')['tailscale_port'], '41641')
+        self.assertEqual({key: self.read('config.json')[key] for key in chosen}, chosen)
 
     def test_license_is_installed_and_scripts_need_no_command_builtin(self):
         (self.pkg / 'res/LICENSE-tailscale.txt').write_text('license notice')

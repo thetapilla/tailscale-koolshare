@@ -441,7 +441,8 @@ func extract(src, meta, dest string) error {
 	if e != nil {
 		return e
 	}
-	if h.Name != "tailscale.combined" || (h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA) || h.Size != d.Unpacked || len(h.PAXRecords) != 0 {
+	// archive/tar already reports a legacy TypeRegA file as TypeReg.
+	if h.Name != "tailscale.combined" || h.Typeflag != tar.TypeReg || h.Size != d.Unpacked || len(h.PAXRecords) != 0 {
 		return errors.New("unexpected core archive member")
 	}
 	out, e := os.OpenFile(filepath.Join(dest, "tailscale.combined"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)

@@ -6,13 +6,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,13 +142,20 @@ func routeInfoPrefixes(info connectorRouteInfo) []netip.Prefix {
 	}
 	return out
 }
-func routesPlan(c *http.Client, list string, exit, connector bool) (string, error) {
+
+var errManagedRoutes = errors.New("invalid managed routes")
+
+// planAdvertised reads the current advertised routes and, for a connector,
+// what it learned. It reports whether they can stay as they are, and otherwise
+// the list to write: the managed routes, both exit defaults when EXIT is set,
+// and learned routes the connector already owns.
+func planAdvertised(c *http.Client, list string, exit, connector bool) (bool, []netip.Prefix, error) {
 	d := []netip.Prefix{}
 	if list != "" {
-		for _, raw := range strings.Split(list, ",") {
+		for raw := range strings.SplitSeq(list, ",") {
 			p, e := netip.ParsePrefix(raw)
 			if e != nil || p.Bits() == 0 {
-				return "", errors.New("invalid managed routes")
+				return false, nil, errManagedRoutes
 			}
 			d = append(d, p.Masked())
 		}
@@ -158,44 +165,35 @@ func routesPlan(c *http.Client, list string, exit, connector bool) (string, erro
 	}
 	var prefs struct{ AdvertiseRoutes json.RawMessage }
 	if err := connectorJSON(context.Background(), c, "prefs", &prefs); err != nil {
-		return "", err
+		return false, nil, err
 	}
 	if len(prefs.AdvertiseRoutes) == 0 {
-		return "", errors.New("current routes unavailable")
+		return false, nil, errors.New("current routes unavailable")
 	}
 	var p []netip.Prefix
 	if err := json.Unmarshal(prefs.AdvertiseRoutes, &p); err != nil {
-		return "", errors.New("current routes invalid")
+		return false, nil, errors.New("current routes invalid")
 	}
 	for _, prefix := range p {
 		if !prefix.IsValid() {
-			return "", errors.New("current routes invalid")
+			return false, nil, errors.New("current routes invalid")
 		}
 	}
 	var info connectorRouteInfo
 	if connector {
 		if err := connectorJSON(context.Background(), c, "appc-route-info", &info); err != nil {
-			return "", err
+			return false, nil, err
 		}
 	}
 	keep, desired := planRoutes(p, d, routeInfoPrefixes(info), connector)
-	if keep {
-		return "keep", nil
-	}
-	values := []string{}
-	for _, p := range desired {
-		if p.Bits() != 0 {
-			values = append(values, p.String())
-		}
-	}
-	return "set\t" + strings.Join(values, ","), nil
+	return keep, desired, nil
 }
 func canonicalDomain(s string) (string, bool) {
 	s = strings.ToLower(strings.TrimSuffix(s, "."))
 	if len(s) == 0 || len(s) > 253 {
 		return "", false
 	}
-	for _, label := range strings.Split(s, ".") {
+	for label := range strings.SplitSeq(s, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return "", false
 		}
@@ -355,7 +353,7 @@ func dnsQuestion(domain string, typ uint16) []byte {
 	b := make([]byte, 12)
 	b[2] = 1
 	b[5] = 1
-	for _, label := range strings.Split(domain, ".") {
+	for label := range strings.SplitSeq(domain, ".") {
 		b = append(b, byte(len(label)))
 		b = append(b, label...)
 	}
@@ -477,7 +475,7 @@ func appcPrime(c *http.Client, peerClient *http.Client, timing primeTiming) (pri
 	// at a random domain, so stalls cannot keep the same later domains
 	// unqueried on every periodic run.
 	start := primeStart(len(exact))
-	exact = append(exact[start:len(exact):len(exact)], exact[:start]...)
+	exact = slices.Concat(exact[start:], exact[:start])
 send:
 	for _, domain := range exact {
 		for _, typ := range []uint16{1, 28} {
@@ -526,18 +524,4 @@ send:
 		case <-time.After(timing.interval):
 		}
 	}
-}
-func runRoutesPlan(args []string) error {
-	if len(args) != 5 {
-		return errors.New("routes-plan SOCKET LIST EXIT CONNECTOR")
-	}
-	if (args[3] != "0" && args[3] != "1") || (args[4] != "0" && args[4] != "1") {
-		return errors.New("invalid route options")
-	}
-	result, err := routesPlan(localClient(args[1]), args[2], args[3] == "1", args[4] == "1")
-	if err != nil {
-		return err
-	}
-	fmt.Println(result)
-	return nil
 }

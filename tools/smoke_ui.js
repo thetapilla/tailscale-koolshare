@@ -44,7 +44,8 @@ const calls = [], scriptErrors = [];
 const lifecycle = { config: { tailscale_enable: '0', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1',
     tailscale_advertise_routes: '0', tailscale_accept_routes: '0', tailscale_exit_node: '0', tailscale_watchdog_enable: '0',
     tailscale_accept_dns: '0', tailscale_custom_routes_enable: '0', tailscale_app_connector: '0',
-    tailscale_accept_routes_lan: '1', tailscale_app_connector_periodic: '0', tailscale_custom_routes: '' },
+    tailscale_accept_routes_lan: '1', tailscale_app_connector_periodic: '0', tailscale_proxy_compat: '1', tailscale_relay_enable: '0',
+    tailscale_relay_port: '22913', tailscale_custom_routes: '' },
     task: null, failNext: false, unavailableReads: 0 };
 // Status overlays cover signed-descriptor identities, connector states and delayed authorization
 // without downloading cores or registering a device on a real tailnet.
@@ -249,7 +250,7 @@ const server = http.createServer((req, res) => {
         assert.equal(await routeInputs.count(), 3);
         await job('apply_settings', /^操作完成$/);
         const routeSave = calls.slice(routesAt).find(call => call.method === 'tailscale_config');
-        assert.match(routeSave.params[1], /^[01]{7}11[01]$/);
+        assert.match(routeSave.params[1], /^[01]{7}11[01]{5}$/);
         assert.equal(routeSave.params[1][3], '0');
         assert.equal(routeSave.params[2], 'b64.' + Buffer.from('192.168.60.0/24,2001:DB8:1::/64').toString('base64url'));
         assert.deepEqual(routeSave.fields, {});
@@ -296,13 +297,13 @@ const server = http.createServer((req, res) => {
         assert.equal(await page.locator('#tailscale_accept_dns').isChecked(), true);
         await job('apply_settings', /^操作完成$/);
         const connectorSave = calls.slice(connectorAt).find(call => call.method === 'tailscale_config');
-        assert.match(connectorSave.params[1], /^[01]{9}1[01]{2}$/);
+        assert.match(connectorSave.params[1], /^[01]{9}1[01]{4}$/);
         await page.reload(); await ready();
         assert.equal(await page.locator('#tailscale_app_connector').isChecked(), true);
-        for (const draftLength of [7, 9, 10, 12]) {
+        for (const draftLength of [7, 9, 10, 12, 14]) {
             const oldDraft = draftLength === 7;
             const task = { id: String(999999999999980 + draftLength), title: '应用设置', method: 'tailscale_config',
-                draft: oldDraft ? '0100000' : '010000001000'.slice(0, draftLength), routes: oldDraft ? undefined : '10.20.0.0/16', reloadConfig: true };
+                draft: oldDraft ? '0100000' : '01000000100001'.slice(0, draftLength), routes: oldDraft ? undefined : '10.20.0.0/16', reloadConfig: true };
             await page.evaluate(task => sessionStorage.setItem('tailscale3_pending', JSON.stringify(task)), task);
             await page.reload(); await ready();
             assert.equal(await text('job_state'), '任务结果无法确认');
@@ -312,6 +313,9 @@ const server = http.createServer((req, res) => {
             assert.equal(await page.locator('#tailscale_app_connector').isChecked(), draftLength < 10);
             // A draft without the LAN bit takes the saved value, which is on.
             assert.equal(await page.locator('#tailscale_accept_routes_lan').isChecked(), draftLength < 12);
+            // Drafts before 3.6.0 take the saved compatibility mode and relay.
+            assert.equal(await page.locator('#tailscale_proxy_compat').isChecked(), draftLength < 14);
+            assert.equal(await page.locator('#tailscale_relay_enable').isChecked(), draftLength === 14);
             assert.deepEqual(await routeInputs.evaluateAll(inputs => inputs.map(input => input.value)), oldDraft ? ['192.168.60.0/24', '2001:db8:1::/64'] : ['10.20.0.0/16']);
         }
         await page.reload(); await ready();

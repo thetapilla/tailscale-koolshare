@@ -101,7 +101,7 @@ class CoreTests(unittest.TestCase):
         script = backend.MOCK.replace("    if args[0]=='quote':", CORE_COMMANDS.rstrip())
         script = script.replace("elif name=='cru':pass", "elif name=='cru':pass" + EXTRA_COMMANDS)
         script = script.replace("elif args[0]=='version':print('1.102.4')", "elif args[0]=='version':print(Path(args[1]).read_text().splitlines()[0].split(':',1)[1])")
-        script = script.replace("print(json.dumps(value))", "current=Path(os.environ['TSKS_ROOT'])/'tailscale/current';value.setdefault('version',json.loads((current/'descriptor.json').read_text())['version']);value.update(read('status-by-core.json',{}).get(os.readlink(current),{}));print(json.dumps(value))")
+        script = script.replace("sample=json.dumps(value)", "current=Path(os.environ['TSKS_ROOT'])/'tailscale/current';value.setdefault('version',json.loads((current/'descriptor.json').read_text())['version']);value.update(read('status-by-core.json',{}).get(os.readlink(current),{}));sample=json.dumps(value)")
         self.command.write_text(script.replace("#!/usr/bin/env python3", "#!" + sys.executable + " -S"))
         for name in ("df", "sync", "cp"):
             (self.mock / name).symlink_to(self.command)

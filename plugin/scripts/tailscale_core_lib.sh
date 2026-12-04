@@ -10,9 +10,9 @@ ts_core_target() {
     printf '%s\n' "$target"
 }
 ts_core_valid() {
-    local dir=$1 expected actual version
+    local dir=$1 expected= described= actual version
     [ -f "$dir/descriptor.json" ] && [ -x "$dir/tailscale.combined" ] || return 1
-    expected=$(ts_get "$dir/descriptor.json" binary_sha256) || return 1
+    ts_vars @"$dir/descriptor.json" expected=binary_sha256 described=version || return 1
     [ "${#expected}" = 64 ] || return 1
     actual=$("$HELPER" sha256 "$dir/tailscale.combined") || {
         ts_job_log '无法读取核心文件的校验值，请检查核心文件和存储状态'; return 1;
@@ -21,7 +21,7 @@ ts_core_valid() {
         ts_job_log '核心文件校验失败，已停止切换；请重新下载核心后重试'; return 1;
     }
     version=$("$HELPER" version "$dir/tailscale.combined") || return 1
-    [ "$version" = "$(ts_get "$dir/descriptor.json" version)" ]
+    [ "$version" = "$described" ]
 }
 # True when a core other than TARGET still occupies storage.
 ts_core_stale() {
@@ -65,10 +65,10 @@ ts_core_journal() {
     chmod 600 "$DATA/.update.txn.$$" && mv -f "$DATA/.update.txn.$$" "$DATA/update.txn" && sync
 }
 ts_core_read_journal() {
-    CORE_OLD=$(ts_get "$DATA/update.txn" old) && CORE_NEW=$(ts_get "$DATA/update.txn" new) &&
-    CORE_HAD_STATE=$(ts_get "$DATA/update.txn" had_state) && CORE_ENABLED=$(ts_get "$DATA/update.txn" enabled) &&
-    CORE_PHASE=$(ts_get "$DATA/update.txn" phase) || return 1
-    local item
+    # A missing field stays empty, which the checks below reject.
+    local old= new= had= enabled= phase= item
+    ts_vars @"$DATA/update.txn" old=old new=new had=had_state enabled=enabled phase=phase || return 1
+    CORE_OLD=$old CORE_NEW=$new CORE_HAD_STATE=$had CORE_ENABLED=$enabled CORE_PHASE=$phase
     for item in "$CORE_OLD" "$CORE_NEW"; do
         case $item in cores/*) ;; *) return 1;; esac
         item=${item#cores/}; case $item in ''|.*|*[!A-Za-z0-9._-]*) return 1;; esac
@@ -113,20 +113,20 @@ ts_core_fetch() {
     [ "$origin" != mirror ] || ts_job_log '无法从 GitHub 下载，已改从镜像下载；内容仍按签名和哈希校验'
 }
 ts_core_check() {
-    local arch current version comparison tmp installed_build offered_build
-    arch=$(ts_get "$DATA/current/descriptor.json" arch) || return 1
+    local arch= current version= comparison tmp installed_build=legacy offered_build=
+    ts_vars @"$DATA/current/descriptor.json" arch=arch installed_build=build || return 1
     case $arch in arm|arm64) ;; *) return 1;; esac
     tmp=$RUN/feed-${TS_JOB:-$$}
     ts_job_write running checking '正在检查核心更新'
     ts_core_fetch 'https://github.com/thetapilla/tailscale-koolshare/releases/download/core-stable/manifest.json' "$tmp.json" 65536 || return 1
     "$HELPER" verify "$tmp.json" "$DATA/release.pub" "$arch" >"$tmp.descriptor" || { rm -f "$tmp.json" "$tmp.descriptor"; return 1; }
     current=$("$HELPER" version "$DATA/current/tailscale.combined") || return 1
-    version=$(ts_get "$tmp.descriptor" version) || return 1
+    ts_vars @"$tmp.descriptor" version=version offered_build=build || return 1
+    [ -n "$version" ] || return 1
     comparison=$("$HELPER" compare "$version" "$current") || return 1
     [ "$comparison" != -1 ] || { ts_job_log '更新源版本低于当前版本，已停止更新检查；如需回退，请使用“回退上一核心”'; return 1; }
     if [ "$comparison" = 0 ]; then
-        installed_build=$(ts_get "$DATA/current/descriptor.json" build) || installed_build=legacy
-        offered_build=$(ts_get "$tmp.descriptor" build) || return 1
+        [ -n "$offered_build" ] || return 1
         case $installed_build in r[1-9]*)
             installed_build=${installed_build#r}; offered_build=${offered_build#r}
             case $installed_build:$offered_build in *[!0-9:]*) return 1;; esac
@@ -162,16 +162,18 @@ ts_core_space() {
     [ "${available:-0}" -ge "$required" ] || { ts_job_log '可用存储不足：核心更新需保留 8 MiB 余量，请释放存储空间后重试'; return 1; }
 }
 ts_core_health() {
-    local old_state=$1 old_id=$2 expected actual actual_long source_commit stamp new_state new_id have_key reason tries=0
-    expected=$(ts_get "$DATA/$CORE_NEW/descriptor.json" version) || return 1
-    source_commit=$(ts_get "$DATA/$CORE_NEW/descriptor.json" source_commit) || source_commit=
+    local old_state=$1 old_id=$2 expected= actual actual_long source_commit= stamp new_state new_id have_key reason tries=0
+    ts_vars @"$DATA/$CORE_NEW/descriptor.json" expected=version source_commit=source_commit || return 1
+    [ -n "$expected" ] || return 1
     # Startup already waits for LocalAPI. Allow a few additional samples for a
     # transient socket failure or a node identity still loading from state.
     while [ "$tries" -lt 5 ]; do
         reason=api
-        if ts_status_file "$RUN/core-health.json" && [ "$(ts_get "$RUN/core-health.json" ok)" = true ]; then
-            actual=$(ts_get "$RUN/core-health.json" version) || actual=
-            actual_long=$(ts_get "$RUN/core-health.json" version_long) || actual_long=$actual
+        actual= new_state= new_id= have_key=
+        unset actual_long
+        if ts_status_vars "$RUN/core-health.json" ok actual=version actual_long=version_long new_state=backend_state \
+                new_id=node_id have_key=have_node_key; then
+            [ -n "${actual_long+set}" ] || actual_long=$actual
             if [ "$actual" != "$expected" ]; then
                 ts_job_log "核心自检失败：版本不匹配（预期 ${expected}，实际 ${actual_long}）"
                 return 1
@@ -188,8 +190,6 @@ ts_core_health() {
                     esac
                 fi;;
             esac
-            new_state=$(ts_get "$RUN/core-health.json" backend_state) || new_state=
-            new_id=$(ts_get "$RUN/core-health.json" node_id) || new_id=
             if [ "$new_state" = NoState ] && ! ts_waiting_for_control "$RUN/core-health.json"; then
                 ts_job_log '核心自检失败：无法确认状态存储和连接意图'
                 return 1
@@ -201,7 +201,6 @@ ts_core_health() {
                 esac
             fi
             if [ -n "$old_id" ] && [ "$old_id" != null ]; then
-                have_key=$(ts_get "$RUN/core-health.json" have_node_key) || have_key=
                 if [ "$have_key" = false ]; then
                     ts_job_log '核心自检失败：原有设备密钥不可用'
                     return 1
@@ -249,9 +248,8 @@ ts_core_switch() {
     CORE_ENABLED=$ENABLE; CORE_HAD_STATE=0
     [ ! -s "$STATE" ] || CORE_HAD_STATE=1
     old_state=; old_id=
-    if [ "$ENABLE" = 1 ] && ts_status_file "$RUN/pre-update-status.json"; then
-        old_state=$(ts_get "$RUN/pre-update-status.json" backend_state) || old_state=
-        old_id=$(ts_get "$RUN/pre-update-status.json" node_id) || old_id=
+    if [ "$ENABLE" = 1 ]; then
+        ts_status_vars "$RUN/pre-update-status.json" old_state=backend_state old_id=node_id || :
     fi
     ts_core_journal prepared || return 1
     ts_job_write running switching '正在切换核心，连接可能短暂中断'
@@ -286,25 +284,27 @@ ts_core_switch() {
     ts_job_log '核心切换已完成'
 }
 ts_core_update() {
-    local tmp version build arch target url required current candidate
+    local tmp version= build= arch= target url= required= current candidate offered= installed=
     ts_core_check || return 1
     tmp=$RUN/core-${TS_JOB:-$$}; mkdir -p "$tmp" || return 1
     cp "$DATA/available.json" "$tmp/descriptor.json" || return 1
-    version=$(ts_get "$tmp/descriptor.json" version); build=$(ts_get "$tmp/descriptor.json" build); arch=$(ts_get "$tmp/descriptor.json" arch)
+    ts_vars @"$tmp/descriptor.json" version=version build=build arch=arch required=unpacked_size url=url \
+        offered=binary_sha256 || { rm -rf "$tmp"; return 1; }
     target=cores/$version-$build-$arch
     current=$(ts_core_target "$DATA/current") || return 1
     if [ "$current" = "$target" ]; then
-        [ "$(ts_get "$DATA/current/descriptor.json" binary_sha256)" = "$(ts_get "$tmp/descriptor.json" binary_sha256)" ] && ts_core_valid "$DATA/current" || { rm -rf "$tmp"; return 1; }
+        ts_vars @"$DATA/current/descriptor.json" installed=binary_sha256 || :
+        [ "$installed" = "$offered" ] && ts_core_valid "$DATA/current" || { rm -rf "$tmp"; return 1; }
         ts_job_log '当前已安装更新源提供的核心，无需更新'; rm -rf "$tmp"; return 0
     fi
-    required=$(ts_get "$tmp/descriptor.json" unpacked_size)
     ts_core_space "$required" || { rm -rf "$tmp"; return 1; }
     ts_job_write running downloading '正在下载并验证核心'
-    url=$(ts_get "$tmp/descriptor.json" url)
     ts_core_fetch "$url" "$tmp/core.tar.gz" 13631488 && "$HELPER" extract "$tmp/core.tar.gz" "$tmp/descriptor.json" "$tmp/core" || { rm -rf "$tmp"; return 1; }
     ts_core_valid "$tmp/core" || { rm -rf "$tmp"; return 1; }
     if [ -e "$DATA/$target" ]; then
-        [ "$(ts_get "$DATA/$target/descriptor.json" binary_sha256)" = "$(ts_get "$tmp/descriptor.json" binary_sha256)" ] && ts_core_valid "$DATA/$target" || { rm -rf "$tmp"; return 1; }
+        installed=
+        ts_vars @"$DATA/$target/descriptor.json" installed=binary_sha256 || :
+        [ "$installed" = "$offered" ] && ts_core_valid "$DATA/$target" || { rm -rf "$tmp"; return 1; }
     else
         candidate=$DATA/cores/.candidate-${TS_JOB:-$$}
         # The shared lock excludes live writers. A previous interrupted copy

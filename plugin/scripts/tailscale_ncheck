@@ -9,17 +9,27 @@ if [ -n "$ID" ]; then
     ts_reply "{\"accepted\":true,\"job_id\":\"$ID\"}"
 fi
 ts_job_write running network '正在检查本机服务与互联网连接'
-if ts_status_file "$RUN/netcheck-status.json"; then
-    ts_job_log "本机服务状态：$(ts_get "$RUN/netcheck-status.json" backend_state)"
+state=
+if ts_status_vars "$RUN/netcheck-status.json" state=backend_state; then
+    ts_job_log "本机服务状态：$state"
 else ts_job_log '本机服务暂不可用，请检查是否已启用 Tailscale'; fi
 if ts_wan_healthy; then ts_job_log '互联网连接与 HTTPS 证书校验通过'; else ts_job_log '互联网连接或 HTTPS 校验未通过，请检查路由器联网状态和系统时间'; fi
-# Never publish raw CLI netcheck output (addresses/host details). Only classify
-# whether a bounded probe finished. Detailed UI status uses sanitized LocalAPI.
-if ts_cli netcheck >/dev/null 2>&1; then
-    ts_job_log 'Tailscale 网络探测已完成'
+ts_job_write running network '正在进行 Tailscale 网络探测，通常需要几秒，最长 25 秒'
+# The helper runs the core's probe within its deadline and appends a summary
+# through the log's credential redaction; without a task it prints it. The
+# summary shows public addresses: they are not credentials, and they tell how
+# the router reaches the Internet.
+log=-
+[ -z "${TS_JOB:-}" ] || log="$RUN/job-$TS_JOB.log"
+if "$HELPER" netcheck "$SOCKET" "$DATA/current/tailscale" "$log" 2>/dev/null; then
+    # The summary is the result: a check whose log the page cannot show failed.
+    if [ -n "${TS_JOB:-}" ] && ! ts_job_publish; then
+        ts_job_write failed network '网络检查已完成，但无法显示结果，请稍后重试'
+        exit 1
+    fi
     ts_job_write success complete '网络检查已完成，详细结果见下方日志'
 else
-    ts_job_log 'Tailscale 网络探测失败或超时'
-    ts_job_write failed network '网络探测未完成，请查看日志并检查联网状态后重试'
+    [ -z "${TS_JOB:-}" ] || ts_job_publish
+    ts_job_write failed network '网络探测未完成，原因见下方日志'
     exit 1
 fi

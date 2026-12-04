@@ -3,7 +3,8 @@
 ts_init || exit 1
 ID=${1:-}; job=${2:-}
 ts_job_id "$ID" && ts_job_id "$job" || exit 1
-file=$WEB/tailscale3_$job.json
+# The record in RUN, which only this plugin writes; WEB holds the page's copy.
+file=$RUN/job-$job.json
 if [ -f "$file" ] && [ ! -L "$file" ]; then
     ts_reply "$(cat "$file")"
 else

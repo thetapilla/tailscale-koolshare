@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func temporaryFile(template string) (string, error) {
@@ -58,6 +59,22 @@ func atomicLink(target, path string) error {
 	defer dir.Close()
 	return dir.Sync()
 }
+
+// openLog opens a log for appending. Task logs live in a directory other
+// programs may write to: a link put in a log's place is not followed, and
+// a FIFO there neither blocks the writer nor receives the log.
+func openLog(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		return nil, errors.New("log is not a regular file")
+	}
+	return f, nil
+}
+
 func logStream(input io.Reader, path string, limit int64) error {
 	reader := bufio.NewReaderSize(input, 65536)
 	var line []byte
@@ -84,7 +101,7 @@ func logStream(input io.Reader, path string, limit int64) error {
 					return se
 				}
 			}
-			f, se := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
+			f, se := openLog(path)
 			if se != nil {
 				return se
 			}

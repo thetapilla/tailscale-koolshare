@@ -59,7 +59,9 @@ func TestExtractChecks(t *testing.T) {
 		name string
 		typ  byte
 		ok   bool
-	}{{"tailscale.combined", tar.TypeReg, true}, {"../tailscale.combined", tar.TypeReg, false}, {"/tailscale.combined", tar.TypeReg, false}, {"tailscale.combined", tar.TypeSymlink, false}, {"install.sh", tar.TypeReg, false}} {
+	}{{"tailscale.combined", tar.TypeReg, true}, {"../tailscale.combined", tar.TypeReg, false}, {"/tailscale.combined", tar.TypeReg, false}, {"tailscale.combined", tar.TypeSymlink, false}, {"install.sh", tar.TypeReg, false},
+		// A legacy regular file (TypeRegA, '\x00') is still accepted.
+		{"tailscale.combined", '\x00', true}} {
 		t.Run(tc.name+string(tc.typ), func(t *testing.T) {
 			src, meta, _ := fixture(t, tc.name, tc.typ)
 			dest := filepath.Join(filepath.Dir(src), "out")
@@ -272,7 +274,7 @@ func TestFetchFallsBackToTheNextSource(t *testing.T) {
 	}
 	// The total limit ends a transfer that keeps trickling.
 	slow := serve(func(w http.ResponseWriter, r *http.Request) {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			w.Write(body[:10])
 			w.(http.Flusher).Flush()
 			time.Sleep(50 * time.Millisecond)
@@ -293,6 +295,27 @@ func TestDeadline(t *testing.T) {
 	e = deadlineCommand(time.Second, []string{"/bin/sh", "-c", "exit 7"}, nil, io.Discard, io.Discard)
 	if !errors.As(e, &code) || code.code != 7 {
 		t.Fatal(e)
+	}
+}
+
+func TestDeadlineInputReachesTheCommand(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "rules")
+	if e := os.WriteFile(file, []byte("*filter\nCOMMIT\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	in, e := os.Open(file)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer in.Close()
+	var out strings.Builder
+	if e = deadlineCommandInput(5*time.Second, []string{"/bin/sh", "-c", "cat"}, nil, in, &out, io.Discard); e != nil || out.String() != "*filter\nCOMMIT\n" {
+		t.Fatalf("%q %v", out.String(), e)
+	}
+	// Without input the command reads an empty stream, never the caller's.
+	out.Reset()
+	if e = deadlineCommand(5*time.Second, []string{"/bin/sh", "-c", "cat"}, nil, &out, io.Discard); e != nil || out.String() != "" {
+		t.Fatalf("%q %v", out.String(), e)
 	}
 }
 func TestCIDR(t *testing.T) {
@@ -330,7 +353,7 @@ func TestELFCommand(t *testing.T) {
 				}
 			}
 			for _, offset := range []int{0, 4, 5, 18, 19} {
-				broken := append([]byte(nil), head...)
+				broken := bytes.Clone(head)
 				broken[offset] ^= 0xff
 				os.WriteFile(file, broken, 0600)
 				if e := checkELF(file, arch); e == nil {

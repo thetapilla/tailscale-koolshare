@@ -58,7 +58,7 @@ check_package_paths() {
 
 check_package() {
     "$VERIFIED_HELPER" check-tree "$PKG" || fail '安装包文件校验失败'
-    [ "$(cat "$PKG/version")" = 3.5.1 ] || fail '插件版本无效'
+    [ "$(cat "$PKG/version")" = 3.6.0 ] || fail '插件版本无效'
 }
 
 verify_helper() {
@@ -159,14 +159,18 @@ elf_ok() {
 core_invalid() { CORE_ERROR=$1; return 1; }
 
 validate_core() {
-    local binary=$1 descriptor=$2 expected size version actual
+    local binary=$1 descriptor=$2 described= expected size version actual fields
     CORE_ERROR=
     [ -f "$binary" ] && [ ! -L "$binary" ] || { core_invalid '核心文件缺失或类型无效'; return 1; }
     elf_ok "$binary" "$ARCH" || { core_invalid '核心 ELF 格式或架构不匹配'; return 1; }
-    [ "$("$VERIFIED_HELPER" json-get "$descriptor" arch)" = "$ARCH" ] || { core_invalid '核心描述中的架构不匹配'; return 1; }
-    expected=$("$VERIFIED_HELPER" json-get "$descriptor" binary_sha256) &&
-        size=$("$VERIFIED_HELPER" json-get "$descriptor" unpacked_size) &&
-        version=$("$VERIFIED_HELPER" json-get "$descriptor" version) || { core_invalid '核心描述缺少必要字段'; return 1; }
+    # One helper start reads the descriptor; a field it lacks stays unset.
+    unset expected size version
+    fields=$("$VERIFIED_HELPER" json-vars @"$descriptor" described=arch expected=binary_sha256 \
+        size=unpacked_size version=version 2>/dev/null) || fields=
+    eval "$fields"
+    [ "$described" = "$ARCH" ] || { core_invalid '核心描述中的架构不匹配'; return 1; }
+    [ -n "${expected+set}" ] && [ -n "${size+set}" ] && [ -n "${version+set}" ] ||
+        { core_invalid '核心描述缺少必要字段'; return 1; }
     case $size in ''|*[!0-9]*) core_invalid '核心大小无效'; return 1;; esac
     [ "$size" -le 12582912 ] && [ "$size" -gt 64 ] || { core_invalid '核心大小超出支持范围'; return 1; }
     actual=$("$VERIFIED_HELPER" sha256 "$binary") || { core_invalid '无法计算核心 SHA-256'; return 1; }
@@ -187,8 +191,13 @@ core_link_ok() {
 verify_bundled() {
     "$VERIFIED_HELPER" verify "$PKG/release.json" "$PKG/release.pub" "$ARCH" >"$STAGE/verified.json" || fail '核心签名校验失败'
     validate_core "$PAYLOAD/tailscale.combined" "$STAGE/verified.json" || fail "$CORE_ERROR"
-    CORE_VERSION=$("$VERIFIED_HELPER" json-get "$STAGE/verified.json" version) || fail '无效核心版本'
-    CORE_BUILD=$("$VERIFIED_HELPER" json-get "$STAGE/verified.json" build) || fail '无效核心构建版本'
+    local fields version build
+    unset version build
+    fields=$("$VERIFIED_HELPER" json-vars @"$STAGE/verified.json" version=version build=build 2>/dev/null) || fields=
+    eval "$fields"
+    [ -n "${version+set}" ] || fail '无效核心版本'
+    [ -n "${build+set}" ] || fail '无效核心构建版本'
+    CORE_VERSION=$version CORE_BUILD=$build
 }
 
 legacy_pid_matches() {
@@ -351,7 +360,7 @@ prepare_files() {
             mkdir -p "$STAGE/backup/${rel%/*}" && cp -a "$path" "$STAGE/backup/$rel" || fail '无法备份现有文件'
         fi
     done <"$STAGE/files"
-    for key in tailscale_enable tailscale_ipv4_enable tailscale_ipv6_enable tailscale_advertise_routes tailscale_accept_routes tailscale_exit_node tailscale_watchdog_enable tailscale_accept_dns tailscale_custom_routes_enable tailscale_app_connector tailscale_accept_routes_lan tailscale_app_connector_periodic tailscale_port tailscale_version; do
+    for key in tailscale_enable tailscale_ipv4_enable tailscale_ipv6_enable tailscale_advertise_routes tailscale_accept_routes tailscale_exit_node tailscale_watchdog_enable tailscale_accept_dns tailscale_custom_routes_enable tailscale_app_connector tailscale_accept_routes_lan tailscale_app_connector_periodic tailscale_port tailscale_proxy_compat tailscale_relay_enable tailscale_relay_port tailscale_version; do
         dbus get "$key" >"$STAGE/dbus/$key" || fail '无法备份插件设置'
     done
     for key in version install name title description author link md5; do
@@ -440,8 +449,8 @@ check_package_paths
 platform
 verify_helper
 check_package
-mkdir -p "$STAGE" "$RUN" || fail '无法创建安全暂存目录'
-chmod 700 "$STAGE" "$RUN"
+mkdir -p "$STAGE" || fail '无法创建安全暂存目录'
+chmod 700 "$STAGE"
 # Package files have been checksum-validated before sourcing the library.
 . "$PKG/scripts/tailscale_lib.sh"
 ts_init || fail '无法初始化插件运行目录'
@@ -475,7 +484,7 @@ while IFS= read -r rel; do
     fi
 done <"$STAGE/files"
 "$VERIFIED_HELPER" atomic-link "$SELECTED" "$DATA/current" || fail '无法切换核心链接'
-for pair in tailscale_enable:0 tailscale_ipv4_enable:1 tailscale_ipv6_enable:1 tailscale_advertise_routes:1 tailscale_accept_routes:1 tailscale_exit_node:0 tailscale_watchdog_enable:1 tailscale_accept_dns:0 tailscale_custom_routes_enable:0 tailscale_accept_routes_lan:1 tailscale_app_connector_periodic:0 tailscale_port:22893; do
+for pair in tailscale_enable:0 tailscale_ipv4_enable:1 tailscale_ipv6_enable:1 tailscale_advertise_routes:1 tailscale_accept_routes:1 tailscale_exit_node:0 tailscale_watchdog_enable:1 tailscale_accept_dns:0 tailscale_custom_routes_enable:0 tailscale_accept_routes_lan:1 tailscale_app_connector_periodic:0 tailscale_port:22893 tailscale_proxy_compat:1 tailscale_relay_enable:0 tailscale_relay_port:22913; do
     key=${pair%:*}; value=${pair#*:}
     [ -n "$(dbus get "$key")" ] || dbus set "$key=$value" || fail '无法设置默认参数'
 done
@@ -483,7 +492,7 @@ HELPER=$KSROOT/bin/tsks-helper
 ts_start || fail '服务就绪检查失败'
 # Registration follows successful readiness, including disabled fresh installs.
 # The software center's "官网 / GitHub" button opens the registered link.
-for pair in tailscale_version=3.5.1 version=3.5.1 install=1 "name=$MODULE" title=Tailscale 'description=连接 Tailscale 网络，共享局域网和互联网出口' 'author=ThetaPilla, sadog' link=https://github.com/thetapilla/tailscale-koolshare; do
+for pair in tailscale_version=3.6.0 version=3.6.0 install=1 "name=$MODULE" title=Tailscale 'description=连接 Tailscale 网络，共享局域网和互联网出口' 'author=ThetaPilla, sadog' link=https://github.com/thetapilla/tailscale-koolshare; do
     case $pair in tailscale_version=*) ;; *) pair=softcenter_module_${MODULE}_$pair;; esac
     dbus set "$pair" || fail '无法注册插件'
 done
@@ -501,4 +510,4 @@ fi
 if [ "$PLATFORM" = hnd ] && [ "$ARCH" = arm ] && machine_64; then
     say '本机的 Linux 内核是 64 位，也可以改用 _hnd64 安装包，使用 64 位核心。'
 fi
-say "Tailscale 3.5.1 安装完成（${PLATFORM} / ${ARCH}）；现有配置与连接身份已保留。"
+say "Tailscale 3.6.0 安装完成（${PLATFORM} / ${ARCH}）；现有配置与连接身份已保留。"

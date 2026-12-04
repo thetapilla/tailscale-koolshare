@@ -5,16 +5,25 @@ ts_parse_request "$@"
 file="$RUN/interfaces.$$"
 result='{"interfaces":['
 separator=
-if ts_status_file "$file"; then
+rm -f "$file"
+# One helper start samples LocalAPI and reads up to 16 addresses; a missing
+# index stays unset.
+unset ip0 ip1 ip2 ip3 ip4 ip5 ip6 ip7 ip8 ip9 ip10 ip11 ip12 ip13 ip14 ip15
+if ts_status_vars "$file" ip0=ips.0 ip1=ips.1 ip2=ips.2 ip3=ips.3 ip4=ips.4 ip5=ips.5 ip6=ips.6 ip7=ips.7 \
+        ip8=ips.8 ip9=ips.9 ip10=ips.10 ip11=ips.11 ip12=ips.12 ip13=ips.13 ip14=ips.14 ip15=ips.15; then
+    # The shell reads the kernel counters itself. read keeps a last line that
+    # lacks its newline while reporting the end of the file.
+    rx=; tx=
+    read -r rx 2>/dev/null <"$TSKS_SYSFS/class/net/tailscale0/statistics/rx_bytes" || :
+    read -r tx 2>/dev/null <"$TSKS_SYSFS/class/net/tailscale0/statistics/tx_bytes" || :
+    ts_counter "$rx" || rx=0
+    ts_counter "$tx" || tx=0
     index=0
     while [ "$index" -lt 16 ]; do
-        addr=$(ts_get "$file" "ips.$index") || break
+        eval "[ -n \"\${ip$index+set}\" ]" || break
+        eval "addr=\$ip$index"
         # Addresses are validated by helper; quote again for the host API.
         case $addr in ''|*[!0-9A-Fa-f:.]*) index=$((index + 1)); continue;; esac
-        rx=$(cat "$TSKS_SYSFS/class/net/tailscale0/statistics/rx_bytes" 2>/dev/null)
-        tx=$(cat "$TSKS_SYSFS/class/net/tailscale0/statistics/tx_bytes" 2>/dev/null)
-        ts_counter "$rx" || rx=0
-        ts_counter "$tx" || tx=0
         result="$result$separator{\"if\":\"tailscale0\",\"ip\":$(ts_quote "$addr"),\"rx\":$rx,\"tx\":$tx}"
         separator=,
         index=$((index + 1))

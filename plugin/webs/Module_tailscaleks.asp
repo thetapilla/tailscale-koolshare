@@ -18,7 +18,7 @@
 <script type="text/javascript" src="/popup.js"></script>
 <script type="text/javascript" src="/validator.js"></script>
 <script type="text/javascript" src="/res/softcenter.js"></script>
-<script type="text/javascript" src="/res/tailscale3.js?v=3.5.1"></script>
+<script type="text/javascript" src="/res/tailscale3.js?v=3.6.0"></script>
 <style type="text/css">
 .FormTitle, .FormTable, .FormTable th, .FormTable td, .FormTable_table, .FormTable_table th, .FormTable_table td {
     font-size:14px; font-family:Roboto-Light,"Microsoft JhengHei",sans-serif;
@@ -40,7 +40,7 @@
 .ts_route_input::placeholder { color:#c4d0d4; opacity:1; }
 .ts_route_delete { min-width:60px; width:60px; margin-left:6px; }
 .ts_route_hint { font-size:12px; }
-.ts_route_input[aria-invalid=true], #tailscale_port[aria-invalid=true] { border:1px solid #ffb95c; outline:1px solid #ffb95c; }
+.ts_route_input[aria-invalid=true], #tailscale_port[aria-invalid=true], #tailscale_relay_port[aria-invalid=true] { border:1px solid #ffb95c; outline:1px solid #ffb95c; }
 #return_btn { cursor:pointer; float:right; margin:0 10px; }
 #task_log { box-sizing:border-box; width:100%; min-height:180px; resize:vertical; background:rgba(0,0,0,.25); color:#fff; border:1px solid #818181; padding:10px; font:12px/1.6 monospace; }
 #task_panel { padding:12px; border:1px solid #818181; }
@@ -114,6 +114,15 @@ function init() {
 <tr><th><label for="tailscale_port">UDP 端口</label></th><td><input id="tailscale_port" class="input_6_table" type="text" maxlength="5" inputmode="numeric" spellcheck="false" disabled="disabled" />
 <div id="tailscale_port_hint" class="ts_notice ts_route_hint" aria-live="polite"></div>
 <div class="ts_help">Tailscale 收发直连数据用的端口，可填 1024–65535，默认 22893。已被其他程序占用的端口不能使用。</div></td></tr>
+<tr><th><label for="tailscale_proxy_compat" title="Tailscale 1.98 起会把内核参数 src_valid_mark 设为 1，透明代理的 Tproxy 模式因此被内核丢包。开启后插件让这个参数保持 0。">透明代理兼容模式</label></th><td><input id="tailscale_proxy_compat" type="checkbox" checked="checked" disabled="disabled" />
+<div class="ts_help">和 MC2 等透明代理插件一起使用时保持开启，否则这些插件的 Tproxy 模式会失效。需要 1.106 或更新的核心。</div>
+<div id="proxy_compat_state" class="ts_help ts_value" aria-live="polite"></div></td></tr>
+<tr><th><label for="tailscale_relay_enable">对等中继</label></th><td><input id="tailscale_relay_enable" type="checkbox" disabled="disabled" />
+<div class="ts_help">让本机为 Tailnet 中无法直连的设备中转流量，通常比经 DERP 服务器中转更快。需要 1.86 或更新的核心，并在管理控制台的访问控制里授权。按上面勾选的「直连协议」放行。</div>
+<div id="relay_status" class="ts_help ts_value" style="display:none;" aria-live="polite"></div></td></tr>
+<tr><th><label for="tailscale_relay_port">中继端口</label></th><td><input id="tailscale_relay_port" class="input_6_table" type="text" maxlength="5" inputmode="numeric" spellcheck="false" disabled="disabled" />
+<div id="tailscale_relay_port_hint" class="ts_notice ts_route_hint" aria-live="polite"></div>
+<div class="ts_help">对等中继收发数据用的 UDP 端口，可填 1024–65535，默认 22913，不能与 UDP 端口相同。路由器没有公网 IP 时，要在上级路由器上转发这个端口。</div></td></tr>
 <tr><th><label for="tailscale_advertise_routes">共享本地局域网</label></th><td><input id="tailscale_advertise_routes" type="checkbox" disabled="disabled" />
 <label class="ts_advanced" for="tailscale_custom_routes_enable"><input id="tailscale_custom_routes_enable" type="checkbox" disabled="disabled" /> 高级：自定义网段</label>
 <div class="ts_help">允许 Tailnet 中的其他设备访问本机局域网。启用后，需在管理控制台批准此子网路由。</div>

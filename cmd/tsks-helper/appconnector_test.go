@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -21,7 +20,7 @@ import (
 func prefixes(list string) []netip.Prefix {
 	out := []netip.Prefix{}
 	if list != "" {
-		for _, s := range strings.Split(list, ",") {
+		for s := range strings.SplitSeq(list, ",") {
 			out = append(out, netip.MustParsePrefix(s))
 		}
 	}
@@ -52,7 +51,10 @@ func TestPlanRoutes(t *testing.T) {
 		})
 	}
 }
-func TestRoutesPlanLocalAPI(t *testing.T) {
+
+// The expected "set" lists are what apply-prefs writes: advertisedForSet of the
+// plan, so exit defaults appear exactly when EXIT is set.
+func TestPlanAdvertisedLocalAPI(t *testing.T) {
 	for _, tc := range []struct {
 		name, prefs, info, list string
 		exit, connector         bool
@@ -66,7 +68,8 @@ func TestRoutesPlanLocalAPI(t *testing.T) {
 		{"empty-prefix-invalid", `{"AdvertiseRoutes":[""]}`, `{}`, "", false, true, 200, "", true},
 		{"disabled-skips-info", `{"AdvertiseRoutes":["198.51.100.1/32"]}`, ``, "", false, false, 501, "set\t", false},
 		{"null-empty", `{"AdvertiseRoutes":null}`, `null`, "", false, true, 200, "keep", false},
-		{"exit", `{"AdvertiseRoutes":["0.0.0.0/0"]}`, `{}`, "", true, false, 200, "set\t", false},
+		{"exit", `{"AdvertiseRoutes":["0.0.0.0/0"]}`, `{}`, "", true, false, 200, "set\t0.0.0.0/0,::/0", false},
+		{"exit-sorted-first", `{"AdvertiseRoutes":[]}`, `{}`, "2001:db8::/64,192.0.2.0/24,10.0.0.0/8", true, false, 200, "set\t0.0.0.0/0,::/0,10.0.0.0/8,192.0.2.0/24,2001:db8::/64", false},
 		{"unsupported", `{"AdvertiseRoutes":[]}`, ``, "", false, true, 501, "", true},
 		{"missing-routes", `{}`, `{}`, "", false, true, 200, "", true},
 		{"bad-prefix", `{"AdvertiseRoutes":["oops"]}`, `{}`, "", false, true, 200, "", true},
@@ -88,16 +91,27 @@ func TestRoutesPlanLocalAPI(t *testing.T) {
 					t.Error(r.URL.Path)
 				}
 			})
-			got, e := routesPlan(c, tc.list, tc.exit, tc.connector)
+			keep, desired, e := planAdvertised(c, tc.list, tc.exit, tc.connector)
+			got := ""
+			if e == nil {
+				got = "keep"
+				if !keep {
+					values := []string{}
+					for _, p := range advertisedForSet(desired, tc.exit) {
+						values = append(values, p.String())
+					}
+					got = "set\t" + strings.Join(values, ",")
+				}
+			}
 			if (e != nil) != tc.fail || got != tc.want {
 				t.Fatalf("got %q, %v", got, e)
 			}
 		})
 	}
-	if _, err := routesPlan(localClient("/missing-tsks-appc-socket"), "", false, true); err == nil {
+	if _, _, err := planAdvertised(localClient("/missing-tsks-appc-socket"), "", false, true); err == nil {
 		t.Fatal("missing socket accepted")
 	}
-	for _, args := range [][]string{{"routes-plan"}, {"routes-plan", "x", "", "true", "1"}, {"routes-plan", "x", "", "0", ""}, {"appc-prime"}, {"appc-prime", "x", "extra"}} {
+	for _, args := range [][]string{{"appc-prime"}, {"appc-prime", "x", "extra"}} {
 		if run(args) == nil {
 			t.Fatalf("accepted %v", args)
 		}
@@ -328,7 +342,7 @@ func TestPrimeBoundedLargeAssignment(t *testing.T) {
 	self.PeerAPIURL = []string{peer.URL}
 	self.TailscaleIPs = []string{u.Hostname()}
 	domains := []string{}
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		domains = append(domains, fmt.Sprintf("host%d.example", i))
 	}
 	attr, _ := json.Marshal(map[string]any{"connectors": []string{"*"}, "domains": domains})
@@ -374,7 +388,7 @@ func TestPrimeStartsWhereItIsTold(t *testing.T) {
 		self.PeerAPIURL = []string{peer.URL}
 		self.TailscaleIPs = []string{u.Hostname()}
 		domains := []string{"*.wild.example"}
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			domains = append(domains, fmt.Sprintf("host%d.example", i))
 		}
 		attr, _ := json.Marshal(map[string]any{"connectors": []string{"*"}, "domains": domains})
@@ -403,7 +417,7 @@ func TestPrimeStartsWhereItIsTold(t *testing.T) {
 			t.Fatalf("start %d: %+v %v queried %s, want %s", start, out, e, got, want)
 		}
 	}
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if n := primeStartDefault(5); n < 0 || n >= 5 {
 			t.Fatalf("default start %d out of range", n)
 		}
@@ -414,7 +428,7 @@ func TestFullStatusConnector(t *testing.T) {
 	for _, prefs := range []string{`{"AppConnector":{"Advertise":true}}`, `{"AppConnector":{"Advertise":false}}`, `{}`, `{"AppConnector":{"Advertise":"true"}}`} {
 		t.Run(prefs, func(t *testing.T) {
 			calls := 0
-			socket := filepath.Join(t.TempDir(), "s")
+			socket := testSocket(t)
 			ln, err := net.Listen("unix", socket)
 			if err != nil {
 				t.Fatal(err)

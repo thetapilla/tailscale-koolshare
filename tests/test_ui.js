@@ -80,10 +80,10 @@ function harness(initialStorage = {}) {
         maxSimultaneous: () => maxSimultaneous, timers };
 }
 
-test('native page keeps menu, all four skins, twelve options, and unique HTML IDs', () => {
+test('native page keeps menu, all four skins, fourteen options, two ports, and unique HTML IDs', () => {
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
     assert.equal(ids.length, new Set(ids).size);
-    for (const key of ['enable', 'ipv4_enable', 'ipv6_enable', 'advertise_routes', 'accept_routes', 'exit_node', 'watchdog_enable', 'accept_dns', 'custom_routes_enable', 'app_connector', 'accept_routes_lan', 'app_connector_periodic']) { assert.ok(ids.includes('tailscale_' + key)); }
+    for (const key of ['enable', 'ipv4_enable', 'ipv6_enable', 'advertise_routes', 'accept_routes', 'exit_node', 'watchdog_enable', 'accept_dns', 'custom_routes_enable', 'app_connector', 'accept_routes_lan', 'app_connector_periodic', 'proxy_compat', 'relay_enable', 'port', 'relay_port']) { assert.ok(ids.includes('tailscale_' + key), key); }
     for (const skin of ['ASUSWRT', 'ROG', 'TUF', 'TS']) { assert.ok(html.includes('[skin=' + skin + ']')); }
     assert.match(html, /show_menu\(menu_hook\)/);
     assert.match(html, /id="tailscale_exit_node"[^]*?<\/tr>\s*<tr><th><label for="tailscale_app_connector"/);
@@ -252,7 +252,7 @@ test('busy rejection releases controls and preserves draft settings', () => {
     const h = harness(); h.boot(); h.change('tailscale_accept_routes', true); h.click('apply_settings');
     const write = h.next('tailscale_config');
     assert.deepEqual(write.body.fields, {});
-    assert.deepEqual(write.body.params, ['web_submit', '111010100010', 'b64.']);
+    assert.deepEqual(write.body.params, ['web_submit', '11101010001010', 'b64.']);
     h.reply(write, { accepted: false, error: 'busy' }); h.advance();
     assert.equal(h.nodes.apply_settings.disabled, false);
     assert.equal(h.nodes.tailscale_accept_routes.checked, true);
@@ -268,7 +268,7 @@ test('switch only edits the draft; Apply submits once and locks concurrent chang
     assert.equal(h.nodes.settings_notice.textContent, '正在提交设置…');
     const write = h.next('tailscale_config');
     assert.deepEqual(write.body.fields, {});
-    assert.deepEqual(write.body.params, ['web_submit', '011000100010', 'b64.']);
+    assert.deepEqual(write.body.params, ['web_submit', '01100010001010', 'b64.']);
     assert.equal(h.app.apply(), false);
     h.accept(write); h.finishJob(h.next('tailscale_job'), 'success'); h.advance();
     const log = h.next(); log.finish(null, 'stopped');
@@ -445,7 +445,7 @@ test('queued save snapshots every setting without exposing DBus fields to httpdb
     h.reply(inFlight, h.status());
     const save = h.next('tailscale_config');
     assert.deepEqual(save.body.fields, {});
-    assert.deepEqual(save.body.params, ['web_submit', '111101000010', 'b64.']);
+    assert.deepEqual(save.body.params, ['web_submit', '11110100001010', 'b64.']);
     assert.ok(h.history.filter(r => r.body).every(r => Object.keys(r.body.fields).length === 0));
 });
 
@@ -523,7 +523,7 @@ test('all draft options including enable are applied in one snapshot and reverti
     assert.equal(h.nodes.daemon_state.textContent, '运行中');
     h.click('apply_settings');
     const write = h.next('tailscale_config');
-    assert.deepEqual(write.body.params, ['web_submit', '011001100010', 'b64.']);
+    assert.deepEqual(write.body.params, ['web_submit', '01100110001010', 'b64.']);
     h.accept(write);
     assert.equal(h.nodes.settings_notice.textContent, '正在应用设置…');
     assert.equal(h.nodes.daemon_state.textContent, '正在停止…');
@@ -647,7 +647,7 @@ test('DNS and custom routes are independent draft settings in a twelve-bit submi
     h.editRoute(2, '   ');
     assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 0);
     h.click('apply_settings'); const write = h.next('tailscale_config');
-    assert.deepEqual(write.body.params, ['web_submit', '111000111010', wire('192.168.60.0/24,2001:db8:1::/64')]);
+    assert.deepEqual(write.body.params, ['web_submit', '11100011101010', wire('192.168.60.0/24,2001:db8:1::/64')]);
     assert.deepEqual(write.body.fields, {});
     assert.ok(h.rows().every(row => row.input.disabled && row.remove.disabled));
     assert.equal(h.nodes.custom_routes_add.disabled, true);
@@ -734,7 +734,7 @@ test('legacy seven-bit task drafts preserve the new configuration values read fr
     assert.equal(h.nodes.tailscale_accept_dns.checked, true);
     assert.equal(h.rows()[0].input.value, '10.20.0.0/16');
     h.click('apply_settings'); const write = reach(h, 'tailscale_config');
-    assert.deepEqual(write.body.params, ['web_submit', '111000111010', wire('10.20.0.0/16')]);
+    assert.deepEqual(write.body.params, ['web_submit', '11100011101010', wire('10.20.0.0/16')]);
 });
 
 test('route baseline loads saved rows and successful normalization replaces the draft', () => {
@@ -829,7 +829,7 @@ test('the LAN option follows remote routes and is on unless saved off', () => {
     assert.equal(h.nodes.tailscale_accept_routes_lan.disabled, true);
     // The saved choice is kept while remote routes are off.
     h.click('apply_settings');
-    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '100000000000', 'b64.']);
+    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '10000000000010', 'b64.']);
     const off = harness(); off.app.init();
     off.reply(off.next(), [{ tailscale_enable: '1', tailscale_accept_routes: '1', tailscale_accept_routes_lan: '0', tailscale_app_connector: '0' }]);
     off.reply(off.next('tailscale_fettle'), off.status()); off.reply(off.next('tailscale_tsnets'), { interfaces: [] }); off.advance();
@@ -847,7 +847,7 @@ test('periodic learning is available only with the connector and is the twelfth 
     assert.equal(h.requests.length, 0);
     h.click('apply_settings');
     const write = h.next('tailscale_config');
-    assert.deepEqual(write.body.params, ['web_submit', '111000100111', 'b64.']);
+    assert.deepEqual(write.body.params, ['web_submit', '11100010011110', 'b64.']);
     assert.equal(h.nodes.tailscale_app_connector_periodic.disabled, true);
     const saved = harness(); saved.app.init();
     saved.reply(saved.next(), [{ tailscale_enable: '1', tailscale_app_connector: '1', tailscale_app_connector_periodic: '1' }]);
@@ -870,7 +870,7 @@ test('while the connector setting awaits migration the later options stay unchan
     assert.equal(h.next('tailscale_config').body.params[1], '100010000');
 });
 
-test('a twelve-bit draft is restored in full after a failed task', () => {
+test('a twelve-bit draft restores its twelve settings after a failed task and reads the newer ones', () => {
     const saved = { id: '64535', method: 'tailscale_config', draft: '111010100101', routes: '', intent: 'apply' };
     const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
     h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
@@ -880,7 +880,7 @@ test('a twelve-bit draft is restored in full after a failed task', () => {
     h.reply(reach(h, '/_api/tailscale_'), [persisted]); h.advance();
     assert.equal(h.nodes.tailscale_accept_routes_lan.checked, false);
     assert.equal(h.nodes.tailscale_app_connector_periodic.checked, true);
-    h.click('apply_settings'); assert.equal(reach(h, 'tailscale_config').body.params[1], saved.draft);
+    h.click('apply_settings'); assert.equal(reach(h, 'tailscale_config').body.params[1], saved.draft + '10');
 });
 
 test('connector edits are draft-only, independent of DNS, and become the tenth snapshot bit', () => {
@@ -890,7 +890,7 @@ test('connector edits are draft-only, independent of DNS, and become the tenth s
     assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
     h.click('apply_settings');
     const write = h.next('tailscale_config');
-    assert.deepEqual(write.body.params, ['web_submit', '111000100110', 'b64.']);
+    assert.deepEqual(write.body.params, ['web_submit', '11100010011010', 'b64.']);
     assert.deepEqual(write.body.fields, {});
     assert.equal(h.nodes.tailscale_app_connector.disabled, true);
 });
@@ -910,7 +910,7 @@ test('seven and nine-bit drafts preserve the current connector setting and nine-
         assert.equal(h.nodes.tailscale_app_connector.checked, true);
         assert.deepEqual(h.rows().map(row => row.input.value), [bits.length === 7 ? '10.20.0.0/16' : '192.168.60.0/24']);
         h.click('apply_settings'); const write = reach(h, 'tailscale_config');
-        assert.equal(write.body.params[1], '111000111110');
+        assert.equal(write.body.params[1], '11100011111010');
     }
 });
 
@@ -924,7 +924,7 @@ test('ten-bit drafts retain an explicit connector change after a failed task and
     h.advance(1500); h.finishJob(reach(h, 'tailscale_job'), 'failed');
     h.reply(reach(h, '/_api/tailscale_'), [persisted]); h.advance();
     assert.equal(h.nodes.tailscale_app_connector.checked, true);
-    h.click('apply_settings'); assert.equal(reach(h, 'tailscale_config').body.params[1], saved.draft + '10');
+    h.click('apply_settings'); assert.equal(reach(h, 'tailscale_config').body.params[1], saved.draft + '1010');
 });
 
 test('an unmigrated connector key adopts the core value without making the form dirty', () => {
@@ -937,7 +937,7 @@ test('an unmigrated connector key adopts the core value without making the form 
         assert.equal(h.nodes.tailscale_app_connector.disabled, false);
         assert.equal(h.nodes.settings_notice.textContent, '');
         assert.equal(h.nodes.app_connector_migration.style.display, 'none');
-        h.click('apply_settings'); assert.equal(h.next('tailscale_config').body.params[1], '100000000' + (advertise ? '1' : '0') + '10');
+        h.click('apply_settings'); assert.equal(h.next('tailscale_config').body.params[1], '100000000' + (advertise ? '1' : '0') + '1010');
     }
 });
 
@@ -958,7 +958,7 @@ test('an explicit persisted connector setting is available even while the daemon
     h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
     assert.equal(h.nodes.tailscale_app_connector.disabled, false);
     assert.equal(h.nodes.tailscale_app_connector.checked, true);
-    h.click('apply_settings'); assert.equal(h.next('tailscale_config').body.params[1], '000000000110');
+    h.click('apply_settings'); assert.equal(h.next('tailscale_config').body.params[1], '00000000011010');
 });
 
 test('connector status covers hidden, failed, untagged, unassigned, and learned states as plain text', () => {
@@ -1023,7 +1023,7 @@ test('core management offers a cleanup action and a retention choice outside the
     assert.equal(h.nodes.settings_notice.textContent, '');
     assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 0);
     h.click('apply_settings');
-    assert.equal(h.next('tailscale_config').body.params[1].length, 12);
+    assert.equal(h.next('tailscale_config').body.params[1].length, 14);
 });
 
 test('the retention choice is saved as soon as it changes', () => {
@@ -1188,7 +1188,7 @@ test('the UDP port shows the saved value or the default and is sent only when ch
     assert.equal(h.nodes.settings_notice.textContent, '');
     h.change('tailscale_exit_node', true);
     h.click('apply_settings');
-    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '111001100010', 'b64.']);
+    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '11100110001010', 'b64.']);
 
     const changed = harness(); changed.app.init();
     changed.reply(changed.next(), [{ tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1', tailscale_port: '30000' }], true);
@@ -1201,7 +1201,7 @@ test('the UDP port shows the saved value or the default and is sent only when ch
     typePort(changed, ' 41641 ');
     changed.click('apply_settings');
     const write = changed.next('tailscale_config');
-    assert.deepEqual(write.body.params, ['web_submit', '111000100010', 'b64.', '41641']);
+    assert.deepEqual(write.body.params, ['web_submit', '11100010001010', 'b64.', '41641']);
     assert.equal(changed.nodes.tailscale_port.disabled, true);
 });
 
@@ -1292,4 +1292,146 @@ test('an invalid saved port is shown with the hint and blocks Apply until correc
     typePort(h, '30000');
     h.click('apply_settings');
     assert.deepEqual(h.next('tailscale_config').body.params.slice(3), ['30000']);
+});
+
+function typeRelayPort(h, value) {
+    const input = h.nodes.tailscale_relay_port;
+    assert.equal(input.disabled, false, 'tailscale_relay_port is disabled');
+    input.value = value; input.events.input(); h.advance();
+}
+
+test('compatibility mode is on unless saved off, the relay is off by default, and they are the last two bits', () => {
+    const h = harness(); h.boot();
+    assert.equal(h.nodes.tailscale_proxy_compat.checked, true);
+    assert.equal(h.nodes.tailscale_relay_enable.checked, false);
+    assert.equal(h.nodes.tailscale_relay_port.value, '22913');
+    assert.equal(h.nodes.settings_notice.textContent, '');
+    h.change('tailscale_proxy_compat', false); h.change('tailscale_relay_enable', true);
+    assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+    h.click('apply_settings');
+    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '11100010001001', 'b64.']);
+    for (const id of ['tailscale_proxy_compat', 'tailscale_relay_enable', 'tailscale_relay_port']) { assert.equal(h.nodes[id].disabled, true, id); }
+
+    const saved = harness(); saved.app.init();
+    saved.reply(saved.next(), [{ tailscale_enable: '1', tailscale_proxy_compat: '0', tailscale_relay_enable: '1', tailscale_relay_port: '30001', tailscale_app_connector: '0' }]);
+    saved.reply(saved.next('tailscale_fettle'), saved.status()); saved.reply(saved.next('tailscale_tsnets'), { interfaces: [] }); saved.advance();
+    assert.equal(saved.nodes.tailscale_proxy_compat.checked, false);
+    assert.equal(saved.nodes.tailscale_relay_enable.checked, true);
+    assert.equal(saved.nodes.tailscale_relay_port.value, '30001');
+    assert.equal(saved.nodes.settings_notice.textContent, '');
+});
+
+test('the relay port is sent only when it changed, after "-" for an unchanged UDP port', () => {
+    const h = harness(); h.boot();
+    typeRelayPort(h, '30001');
+    assert.equal(h.nodes.settings_notice.textContent, '设置尚未应用');
+    typeRelayPort(h, '22913');
+    assert.equal(h.nodes.settings_notice.textContent, '');
+    typeRelayPort(h, ' 30001 ');
+    h.click('apply_settings');
+    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '11100010001010', 'b64.', '-', '30001']);
+    const pending = JSON.parse(h.storage.tailscale3_pending);
+    assert.equal(pending.relayPort, '30001');
+    assert.equal(pending.port, undefined);
+    assert.equal(h.nodes.tailscale_relay_port.disabled, true);
+
+    const both = harness(); both.boot();
+    typePort(both, '30000'); typeRelayPort(both, '30001');
+    both.click('apply_settings');
+    assert.deepEqual(both.next('tailscale_config').body.params.slice(3), ['30000', '30001']);
+});
+
+test('an invalid relay port, or one equal to the UDP port while the relay is on, is explained and never submitted', () => {
+    for (const value of ['80', '1023', '65536', '022913', '', 'abc']) {
+        const h = harness(); h.boot();
+        typeRelayPort(h, value);
+        assert.equal(h.nodes.tailscale_relay_port_hint.textContent, '请填写 1024–65535 之间的整数。', value);
+        assert.equal(h.nodes.tailscale_relay_port.attrs['aria-invalid'], 'true');
+        h.nodes.apply_settings.events.click(); h.advance();
+        assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 0, value);
+    }
+    const h = harness(); h.boot();
+    typeRelayPort(h, '22893');
+    assert.equal(h.nodes.tailscale_relay_port_hint.textContent, '');
+    h.change('tailscale_relay_enable', true);
+    assert.equal(h.nodes.tailscale_relay_port_hint.textContent, '不能与 UDP 端口相同。');
+    assert.equal(h.nodes.tailscale_relay_port.attrs['aria-invalid'], 'true');
+    h.nodes.apply_settings.events.click(); h.advance();
+    assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 0);
+    typePort(h, '30000');
+    assert.equal(h.nodes.tailscale_relay_port_hint.textContent, '');
+    h.click('apply_settings');
+    assert.deepEqual(h.next('tailscale_config').body.params.slice(1), ['11100010001011', 'b64.', '30000', '22893']);
+});
+
+test('rejected relay ports are explained and keep the typed port', () => {
+    for (const [error, message] of [['invalid_relay_port', '中继端口无效，请填写 1024–65535 之间的整数。'],
+        ['relay_port_conflict', '中继端口不能与 UDP 端口相同，请换一个端口。']]) {
+        const h = harness(); h.boot(); typeRelayPort(h, '40000'); h.click('apply_settings');
+        h.reply(h.next('tailscale_config'), { accepted: false, error });
+        assert.equal(h.nodes.job_message.textContent, message);
+        assert.equal(h.nodes.tailscale_relay_port.value, '40000');
+        assert.equal(h.nodes.apply_settings.disabled, false);
+    }
+});
+
+test('a fourteen-bit draft and its relay port are restored after a failed task; without one the saved port is read', () => {
+    for (const [relayPort, expected] of [['40001', '40001'], [undefined, '30001']]) {
+        const saved = { id: '64537', method: 'tailscale_config', draft: '11100010001001', routes: '', intent: 'apply' };
+        if (relayPort) { saved.relayPort = relayPort; }
+        const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
+        h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
+        const persisted = { tailscale_enable: '1', tailscale_app_connector: '0', tailscale_relay_port: '30001' };
+        h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
+        h.advance(1500); h.finishJob(reach(h, 'tailscale_job'), 'failed');
+        h.reply(reach(h, '/_api/tailscale_'), [persisted]); h.advance();
+        assert.equal(h.nodes.tailscale_relay_port.value, expected, String(relayPort));
+        assert.equal(h.nodes.tailscale_proxy_compat.checked, false);
+        assert.equal(h.nodes.tailscale_relay_enable.checked, true);
+        h.click('apply_settings');
+        const write = reach(h, 'tailscale_config');
+        assert.equal(write.body.params[1], saved.draft);
+        assert.deepEqual(write.body.params.slice(3), relayPort ? ['-', relayPort] : []);
+    }
+});
+
+test('without the connector value the new settings stay locked and are not sent', () => {
+    const h = harness(); h.app.init(); h.reply(h.next(), [{ tailscale_enable: '0', tailscale_relay_port: '80' }]);
+    h.reply(h.next('tailscale_fettle'), h.status({ enabled: false, error: 'local_api_unavailable',
+        app_connector: { advertise: null, tags: [], assigned_domains: [], learned: {}, error: 'local_api_unavailable' } }));
+    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+    for (const id of ['tailscale_proxy_compat', 'tailscale_relay_enable', 'tailscale_relay_port']) { assert.equal(h.nodes[id].disabled, true, id); }
+    // A nine-bit submission cannot carry them, so their values do not block it.
+    h.change('tailscale_enable', true); h.click('apply_settings');
+    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '100000000', 'b64.']);
+});
+
+test('the status shows the kernel parameter and whether the compatibility mode and the relay work', () => {
+    const h = harness(); h.boot();
+    const show = extra => { h.reply(reach(h, 'tailscale_fettle'), h.status(extra)); h.advance(); };
+    for (const [compat, expected] of [
+        [{ enabled: true, supported: true, src_valid_mark: 0 }, '内核参数 src_valid_mark 当前为 0'],
+        [{ enabled: true, supported: false, src_valid_mark: 1 }, '内核参数 src_valid_mark 当前为 1；当前核心不支持兼容模式，需要 1.106 或更新的核心'],
+        [{ enabled: true, supported: true, src_valid_mark: 1 }, '内核参数 src_valid_mark 当前为 1；兼容模式没有生效：参数被改回了 1，重新应用设置后恢复'],
+        [{ enabled: false, supported: true, src_valid_mark: 1 }, '内核参数 src_valid_mark 当前为 1'],
+        [{ enabled: true, supported: true, src_valid_mark: null }, '暂时无法读取内核参数 src_valid_mark'],
+        [{ enabled: true, supported: true, src_valid_mark: '<b>0</b>' }, '暂时无法读取内核参数 src_valid_mark']
+    ]) {
+        show({ proxy_compat: compat });
+        assert.equal(h.nodes.proxy_compat_state.textContent, expected, JSON.stringify(compat));
+    }
+    for (const [extra, expected] of [
+        [{ relay: { enabled: false, supported: true, port: null, listening: false, sessions: null } }, ''],
+        [{ relay: { enabled: true, supported: false, port: null, listening: false, sessions: null } }, '当前核心不支持对等中继，需要 1.86 或更新的核心'],
+        [{ relay: { enabled: true, supported: true, port: 22913, listening: true, sessions: 2 } }, '正在监听 UDP 端口 22913，当前中继会话 2 个'],
+        [{ relay: { enabled: true, supported: true, port: 22913, listening: true, sessions: null } }, '正在监听 UDP 端口 22913'],
+        [{ relay: { enabled: true, supported: true, port: 22913, listening: false, sessions: 0 } }, '中继没有在监听；端口可能被其他程序占用，请查看操作日志或生成诊断摘要'],
+        [{ relay: { enabled: true, supported: true, port: 22913, listening: null, sessions: null } }, ''],
+        [{ enabled: false, relay: { enabled: true, supported: true, port: null, listening: false, sessions: null } }, ''],
+        [{ relay: { enabled: true, supported: true, port: '<b>1</b>', listening: true, sessions: 1 } }, '']
+    ]) {
+        show(extra);
+        assert.equal(h.nodes.relay_status.textContent, expected, JSON.stringify(extra));
+        assert.equal(h.nodes.relay_status.style.display, expected ? '' : 'none');
+    }
 });

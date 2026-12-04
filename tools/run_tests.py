@@ -5,6 +5,12 @@ The shell-driven suites spend nearly all of their time starting short-lived
 processes, so the tests run in separate worker processes rather than threads:
 each test keeps its own module state, mocks and environment. Tests start
 longest first, using the durations recorded by earlier runs when available.
+
+--shard K/N splits the tests by the CI durations committed in
+tests/durations.json, so every shard of one CI run gets the same split: each
+test, longest first, joins the shard with the least time so far. A test the
+table lacks counts as the median of its module. Refresh the table from a CI
+run with tools/update_test_durations.py.
 """
 import argparse
 import concurrent.futures
@@ -14,6 +20,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import statistics
 import sys
 import tempfile
 import time
@@ -21,6 +28,12 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
+# CI durations by profile: "unit" for the host's suites, "busybox" for the
+# backend suites under the firmware's shell.
+TABLE = TESTS / "durations.json"
+# The CPUs of GitHub's standard Linux runners, x64 and arm64: a shard runs
+# this many tests at once.
+RUNNER_CPUS = 4
 # Without recorded durations, start the shell-driven suites first.
 HEAVY = {"test_backend": 0, "test_install": 1, "test_core": 2}
 
@@ -128,6 +141,68 @@ def order(tests, durations):
     return sorted(tests, key=key)
 
 
+def load_table(path, profile):
+    """The CI durations PATH records for PROFILE, by test id."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    section = data.get(profile) if isinstance(data, dict) else None
+    if not isinstance(section, dict):
+        return {}
+    return {k: float(v) for k, v in section.items()
+            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0}
+
+
+def estimates(tests, table):
+    """Each test's duration in TABLE. A test without one counts as the median
+    of its module's, else of all, else one second."""
+    modules = {}
+    for test_id, seconds in table.items():
+        modules.setdefault(test_id.split(".", 1)[0], []).append(seconds)
+    overall = statistics.median(table.values()) if table else 1.0
+    medians = {module: statistics.median(values) for module, values in modules.items()}
+    return {test_id: table[test_id] if test_id in table else medians.get(test_id.split(".", 1)[0], overall)
+            for test_id in tests}
+
+
+def assign_shards(tests, table, count):
+    """Split TESTS into COUNT shards, longest processing time first: each test,
+    longest first and equal ones by id, joins the shard with the least time so
+    far, the first of equal ones. The split depends only on the tests and the
+    table, never on their order or on this machine."""
+    cost = estimates(tests, table)
+    shards, loads = [[] for _ in range(count)], [0.0] * count
+    for test_id in sorted(set(tests), key=lambda test_id: (-cost[test_id], test_id)):
+        index = min(range(count), key=lambda shard: (loads[shard], shard))
+        shards[index].append(test_id)
+        loads[index] += cost[test_id]
+    return shards, cost
+
+
+def makespan(durations, workers):
+    """The time WORKERS processes take for DURATIONS, longest first."""
+    finish = [0.0] * workers
+    for seconds in sorted(durations, reverse=True):
+        index = min(range(workers), key=lambda worker: (finish[worker], worker))
+        finish[index] += seconds
+    return max(finish)
+
+
+def balance_warning(shards, cost, workers=RUNNER_CPUS):
+    """A message when the slowest shard is estimated above 1.15 times the
+    longer of the longest test and an even share of the total; else None."""
+    total = sum(cost.values())
+    longest = max(cost.values(), default=0.0)
+    bound = 1.15 * max(longest, total / (len(shards) * workers))
+    slowest = max(makespan([cost[test_id] for test_id in shard], workers) for shard in shards)
+    if slowest <= bound:
+        return None
+    return (f"the slowest of {len(shards)} shards is estimated at {slowest:.0f}s, above 1.15 x max(longest test "
+            f"{longest:.0f}s, total {total:.0f}s / ({len(shards)} shards x {workers} CPUs)) = {bound:.0f}s. "
+            "Refresh tests/durations.json from a recent run with tools/update_test_durations.py, or change the shard count.")
+
+
 def load_durations(path):
     try:
         data = json.loads(path.read_text())
@@ -159,7 +234,10 @@ def main():
     parser.add_argument("-p", "--pattern", action="append", help="discovery pattern, repeatable (default test_*.py)")
     parser.add_argument("-s", "--start", type=Path, default=TESTS, help="test directory (default tests/)")
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="worker processes (default: every CPU)")
-    parser.add_argument("--shard", help="K/N: run only the K-th of N interleaved slices of the sorted test list")
+    parser.add_argument("--shard", help="K/N: run only the K-th of N shards, balanced by tests/durations.json")
+    parser.add_argument("--profile", choices=("unit", "busybox"), default="unit",
+                        help="section of tests/durations.json that balances --shard (default unit)")
+    parser.add_argument("--list", action="store_true", help="print the ids of the selected tests and stop")
     parser.add_argument("--durations", default=str(ROOT / ".cache/test-durations.json"),
                         help="file of recorded test durations used to start long tests first; empty to disable")
     parser.add_argument("-q", "--quiet", action="store_true", help="print only failures and the summary")
@@ -168,6 +246,8 @@ def main():
         parser.error("--jobs must be at least 1")
     start = args.start.resolve()
     tests, local = discover(start, args.pattern or ["test_*.py"], args.targets)
+    # The table beside the tests: tests/durations.json by default.
+    table = load_table(start / TABLE.name, args.profile)
     if args.shard:
         try:
             index, count = (int(part) for part in args.shard.split("/"))
@@ -175,12 +255,22 @@ def main():
             parser.error("--shard must look like K/N")
         if not 1 <= index <= count:
             parser.error("--shard K/N needs 1 <= K <= N")
-        tests = tests[index - 1::count]
+        shards, cost = assign_shards(tests, table, count)
+        # Every shard computes the same split; the first one reports it. A
+        # listing prints test ids only.
+        if index == 1 and not args.list and (warning := balance_warning(shards, cost)):
+            prefix = "::warning title=Test shards::" if os.environ.get("GITHUB_ACTIONS") == "true" else "Warning: "
+            print(prefix + warning, flush=True)
+        tests = sorted(shards[index - 1])
+    if args.list:
+        print("\n".join(tests))
+        return 0
     if not tests and not local:
         print("No tests found", file=sys.stderr)
         return 1
     durations_path = Path(args.durations) if args.durations else None
-    durations = load_durations(durations_path) if durations_path else {}
+    # This machine's own durations order the tests best; CI has only the table.
+    durations = {**table, **(load_durations(durations_path) if durations_path else {})}
     began = time.monotonic()
     results, details = [], []
 

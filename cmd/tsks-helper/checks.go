@@ -48,7 +48,7 @@ func packagePath(name string) bool {
 	if len(name) == 0 || len(name) > 1024 || !packagePathRE.MatchString(name) || strings.HasPrefix(name, "/") {
 		return false
 	}
-	for _, part := range strings.Split(name, "/") {
+	for part := range strings.SplitSeq(name, "/") {
 		if part == "" || part == "." || part == ".." {
 			return false
 		}

@@ -111,7 +111,8 @@ python3 tools/release_core.py --key .secrets/release.key
 [core-release.yml](../.github/workflows/core-release.yml) 每天读取官方稳定源，也可以手动指定稳定版本运行：
 
 - 检查任务验证当前的签名稳定源。
-- 构建任务只编译两种核心、辅助程序和冒烟测试用的状态生成器，产物交给后面的任务。
+- 构建分三个任务同时进行，只编译，产物交给后面的任务：两种核心各占一台跑机（`build_core.py --arch`），编译器和 UPX 可以用满它的 CPU，编完再用同一份源码和模块缓存编译这种架构的冒烟测试状态生成器；第三个任务编译辅助程序。
+- 冒烟测试和发布任务下载这几份产物后，用 `combine_core_builds.py` 合并到 `build/`；两种架构的构建元数据和依赖锁必须完全一致，否则停止。
 - 冒烟测试在原生 ARM 跑机上按架构分成两个任务。32 位核心先试着原生运行，跑机不能执行 32 位 ARM 程序时才改用 QEMU。
 - 固定工具链的辅助程序测试和整套 [Plugin checks](../.github/workflows/test.yml) 与构建同时进行；发布任务等以上全部通过后才运行。
 - 构建和测试任务只有仓库读权限，接触不到签名密钥。

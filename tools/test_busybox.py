@@ -136,7 +136,7 @@ exec "$@"
     for suite in suites:
         runner += ["-p", "test_" + suite + ".py"]
     if args.shard:
-        runner += ["--shard", args.shard]
+        runner += ["--shard", args.shard, "--profile", "busybox"]
     if args.jobs:
         runner += ["-j", str(args.jobs)]
     subprocess.run(["docker", "run", "--rm", "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", *mounts,

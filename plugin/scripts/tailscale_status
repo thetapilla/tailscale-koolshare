@@ -16,7 +16,7 @@ result_file=$(ts_temp "$RUN/status-result.XXXXXX") || {
 }
 # Sanitize CLI output as it arrives; keep the command result separately because
 # ash pipelines otherwise report only the log writer's exit status.
-if (ts_cli status 2>&1; printf '%s\n' "$?" >"$result_file") | "$HELPER" log "$WEB/tailscale3_$TS_JOB.log" 65536 &&
+if (ts_cli status 2>&1; printf '%s\n' "$?" >"$result_file") | ts_job_stream 65536 &&
         [ "$(cat "$result_file")" = 0 ]; then
     ts_job_write success complete '连接详情已读取，请查看下方日志'
 else

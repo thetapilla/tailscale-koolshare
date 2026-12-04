@@ -18,7 +18,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SHELL = os.environ.get("TSKS_TEST_SHELL", "/bin/sh")
 FIRMWARE_TOOLS = ("awk", "cat", "chmod", "cp", "date", "df", "grep", "ln", "ls", "mkdir",
-                  "mv", "readlink", "rm", "sleep", "tail", "tr", "uname", "wc", "which")
+                  "mv", "readlink", "rm", "sed", "sh", "sleep", "tail", "tr", "uname", "wc", "which")
 
 def routes_wire(value):
     return "b64." + base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
@@ -32,7 +32,36 @@ def read(n, default):
     try:return json.loads((root/n).read_text())
     except FileNotFoundError:return default
 def write(n,data):(root/n).write_text(json.dumps(data))
+def json_vars(argv):
+    # Same values as json-get, as shell assignments; see vars.go.
+    import re
+    out=[];doc=None;selected=False
+    for arg in argv:
+        if arg.startswith('@'):
+            selected=True
+            try:doc=json.loads(Path(arg[1:]).read_text())
+            except (OSError,ValueError):doc=None
+            continue
+        name,sep,field=arg.partition('=')
+        if not selected or not sep or not field or re.fullmatch('[a-z][a-z0-9_]{0,31}',name) is None:sys.exit(2)
+        if doc is None:continue
+        try:
+            val=doc
+            for part in field.split('.'):val=val[int(part)] if isinstance(val,list) else val[part]
+        except (KeyError,IndexError,ValueError,TypeError):continue
+        text=(val if isinstance(val,str) else json.dumps(val,separators=(',',':'))).rstrip('\n').replace('\0','')
+        out.append(name+"='"+text.replace("'","'\\''")+"'\n")
+    return ''.join(out)
 with (root/'calls.jsonl').open('a') as f:f.write(json.dumps([name,args])+'\n')
+
+def break_public_log(log):
+    # Another program puts a directory where the page's copy of a job log
+    # goes, after the job began.
+    if read('break-public-log.json',False):
+        job=Path(log).name[len('job-'):-len('.log')]
+        public=Path(os.environ['TSKS_WEB'])/('tailscale3_'+job+'.log')
+        if public.is_file():public.unlink();public.mkdir()
+
 if name=='dbus':
     data=read('config.json',{})
     if args[0]=='get':print(data.get(args[1],''))
@@ -58,8 +87,7 @@ elif name=='flock':
     try:fcntl.flock(int(args[-1]),fcntl.LOCK_UN if '-u' in args else fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:sys.exit(1)
     if '-u' not in args and os.environ.get('PUBLISH_JOB_ON_LOCK'):
-        dest=Path(os.environ['TSKS_WEB']);dest.mkdir(exist_ok=True)
-        (dest/'tailscale3_999.json').write_text(os.environ['PUBLISH_JOB_ON_LOCK'])
+        (Path(os.environ['TSKS_RUN'])/'job-999.json').write_text(os.environ['PUBLISH_JOB_ON_LOCK'])
 elif name=='curl':
     if '--data-binary' in args or '-d' in args:
         option='--data-binary' if '--data-binary' in args else '-d'
@@ -103,9 +131,17 @@ elif name=='tsks-helper':
                 entry=json.dumps(values[index-1],ensure_ascii=False)[1:-1] or '(empty)'
                 error=str(index)+'\t'+entry+'\t无效的 CIDR 网段'
             print(error,file=sys.stderr);sys.exit(1)
-    elif args[0]=='routes-plan':
-        if read('routes-plan-exit.json',0):sys.exit(1)
-        print(read('routes-plan.json','set\t'+args[2]))
+    elif args[0]=='apply-prefs':
+        # SOCKET LIST EXIT CONNECTOR ACCEPT DNS RELAY; a successful edit
+        # changes the core's connector preference like the real one.
+        code=read('apply-prefs-exit.json',0)
+        # tailscaled refused the merged preferences and gave its reason.
+        if code==5:print('refused '+read('apply-prefs-refusal.json','fixture reason'))
+        if code:sys.exit(code)
+        value=read('status.json',{})
+        value.setdefault('app_connector',{})['advertise']=args[4]=='1'
+        write('status.json',value)
+        print(read('apply-prefs.json','set '+('off' if args[7]=='off' else 'on')))
     elif args[0]=='appc-prime':
         if read('appc-prime-exit.json',0):sys.exit(1)
         print(json.dumps(read('appc-prime.json',{'assigned':2,'primed':2,'learned':1,'wildcards':0,'denied':False})))
@@ -122,12 +158,34 @@ elif name=='tsks-helper':
             for part in args[2].split('.'):val=val[int(part)] if isinstance(val,list) else val[part]
             print(val if isinstance(val,str) else json.dumps(val,separators=(',',':')))
         except (FileNotFoundError,KeyError,IndexError,ValueError,TypeError):sys.exit(1)
+    elif args[0]=='json-vars':
+        sys.stdout.write(json_vars(args[1:]))
     elif args[0]=='status':
+        # status SOCKET [--require-ok] [--vars FILE [NAME=FIELD...] [@FILE...]]
         queue=read('status-queue.json',[])
         if queue:value=queue.pop(0);write('status-queue.json',queue)
         else:value=read('status.json',{})
         if value is None:sys.exit(1)
-        print(json.dumps(value))
+        sample=json.dumps(value)
+        rest=args[2:];require=rest[:1]==['--require-ok']
+        if require:rest=rest[1:]
+        if rest and (rest[0]!='--vars' or len(rest)<2):sys.exit(2)
+        if not rest:print(sample)
+        if require and value.get('ok') is not True:sys.exit(3)
+        if rest:
+            Path(rest[1]).write_text(sample+'\n')
+            sys.stdout.write(json_vars(['@'+rest[1]]+rest[2:]))
+    elif args[0]=='netcheck':
+        # SOCKET CLI LOG. The Go suite owns the summary; this writes fixed lines.
+        code=read('netcheck-exit.json',0)
+        lines={0:['Tailscale 网络探测结果','IPv4：可用，公网地址 192.0.2.10（探测连接在公网上的端口为 41641）'],
+               124:['网络探测超时：25 秒内没有完成，请检查联网状态后重试']}.get(code,['网络探测失败：fixture'])
+        text='\n'.join(lines)+'\n'
+        if args[3]=='-':sys.stdout.write(text)
+        else:
+            with open(args[3],'a') as dest:dest.write(text)
+            break_public_log(args[3])
+        sys.exit(code)
     elif args[0]=='connect':
         result=read('connect_exit.json',0)
         if result==0:
@@ -150,35 +208,100 @@ elif name=='tsks-helper':
         sys.exit(subprocess.run(args[2:]).returncode)
     elif args[0]=='version':print('1.102.4')
     elif args[0]=='udp-free':
-        if args[1] in read('udp-error.json',[]):sys.exit(1)
+        # One line per port; one port without an answer fails them all.
+        if any(port in read('udp-error.json',[]) for port in args[1:]):sys.exit(1)
         # A list holds ports taken in both families; a map names the families.
         busy=read('udp-busy.json',{})
         if isinstance(busy,list):busy={port:'ipv4 ipv6' for port in busy}
-        print('busy '+busy[args[1]] if args[1] in busy else 'free')
+        print('\n'.join('busy '+busy[port] if port in busy else 'free' for port in args[1:]))
     elif args[0]=='log':
         if read('log_exit.json',0):sys.exit(1)
         with open(args[1],'a') as dest:
             for line in sys.stdin:dest.write(line);dest.flush()
+        break_public_log(args[1])
 elif name in ('tailscale','tailscaled'):
     if name=='tailscale' and (any(arg in ('up','login','update') for arg in args) or any(arg.startswith('--reset') for arg in args)):
         (root/'forbidden-cli').write_text(json.dumps(args));sys.exit(99)
+    if name=='tailscaled':
+        write('daemon-env.json',{'TS_DEBUG_DISABLE_SRC_VALID_MARK':os.environ.get('TS_DEBUG_DISABLE_SRC_VALID_MARK')})
     if name=='tailscaled' and os.environ.get('MOCK_DAEMON')=='1':
-        import time
+        import signal,shutil,time
         proc=Path(os.environ['TSKS_PROC'])/str(os.getpid());proc.mkdir(parents=True)
         (proc/'cmdline').write_bytes((sys.argv[0]+'\0'+'\0'.join(args)).encode())
+        # Like the kernel's, the command line of an ended process is gone even
+        # before its parent reaps it.
+        def ended(*_):
+            shutil.rmtree(proc,ignore_errors=True);os._exit(0)
+        signal.signal(signal.SIGTERM,ended)
         print('mock daemon started',flush=True)
         while True:time.sleep(1)
-    if name=='tailscale':
+    if name=='tailscale' and 'netcheck' in args:
+        # A report as "netcheck --format=json" prints it, for the real helper.
+        print(json.dumps(read('netcheck.json',{'UDP':True,'IPv4':True,'IPv4CanSend':True,'MappingVariesByDestIP':False,
+              'PreferredDERP':1,'RegionLatency':{'1':20000000},'RegionV4Latency':{'1':20000000},'GlobalV4':'192.0.2.10:41641'})))
+    elif name=='tailscale':
         print(read('cli_output.json',''),end='')
-        if read('cli_exit.json',0)==0 and 'set' in args:
-            for arg in args:
-                if arg.startswith('--advertise-connector='):
-                    value=read('status.json',{})
-                    value.setdefault('app_connector',{})['advertise']=arg.endswith('=true')
-                    write('status.json',value)
     sys.exit(read('cli_exit.json',0))
 elif name=='cru':pass
 elif name=='logger':pass
+elif name in ('iptables-restore','ip6tables-restore'):
+    # iptables-restore --noflush: each table is committed whole or not at all.
+    import shlex
+    mode=read('iptables-wait.json','legacy');family=name.split('-')[0]
+    if args==['--help']:
+        if mode=='help-failed':sys.exit(1)
+        print('Usage: '+name+' [-b] [-c] [-v] [-t] [-h]'+(' [ --wait=<seconds> ]' if mode in ('wait','seconds') else ''))
+        print('\t   [ --noflush ]')
+        sys.exit(1)  # the firmware's iptables-restore 1.4 ends its help with 1
+    if '-w' in args:
+        if mode not in ('wait','seconds'):sys.exit(2)
+        args.remove('-w')
+    if args!=['--noflush']:raise RuntimeError(args)
+    builtin=('INPUT','OUTPUT','FORWARD','PREROUTING','POSTROUTING')
+    db=read('firewall.json',{});work=None;key=None
+    # Another program, such as a firmware rebuild, removes a rule after the
+    # plugin listed the table and before its restore.
+    vanish=read('vanish-before-restore.json',None)
+    if vanish and vanish['family']==family:
+        db[family+':'+vanish['table']][vanish['chain']].remove(vanish['rule'])
+        write('firewall.json',db);(root/'vanish-before-restore.json').unlink()
+    def refuse(message):print(name+': '+message,file=sys.stderr);sys.exit(1)
+    for line in sys.stdin.read().splitlines():
+        line=line.strip()
+        if not line or line.startswith('#'):continue
+        if line.startswith('*'):
+            table=line[1:]
+            if family=='ip6tables' and table=='nat' and read('nat6-missing.json',False):refuse("can't initialize ip6tables table `nat'")
+            if family=='ip6tables' and table=='nat' and read('nat6-busy.json',0)>0:
+                write('nat6-busy.json',read('nat6-busy.json',0)-1)
+                print('Another app is currently holding the xtables lock.',file=sys.stderr);sys.exit(4)
+            if read('restore-fail.json','')==family+':'+table:refuse('commit failed')
+            key=family+':'+table;work=json.loads(json.dumps(db.get(key) or {c:[] for c in builtin}))
+        elif line.startswith(':'):
+            chain=line[1:].split()[0]
+            if chain not in builtin:work[chain]=[]
+        elif line=='COMMIT':
+            db[key]=work;write('firewall.json',db);work=None
+        else:
+            words=shlex.split(line);op,chain=words[:2];rule=words[2:]
+            if read('iptables-fail-once.json','')=='DNAT' and 'DNAT' in rule and not (root/'iptables-restore-failed').exists():
+                (root/'iptables-restore-failed').touch();refuse('DNAT target failed')
+            if chain not in work:refuse("chain `"+chain+"' does not exist")
+            if op=='-F':work[chain]=[]
+            elif op=='-X':
+                if work[chain] or any(r[r.index('-j')+1:r.index('-j')+2]==[chain] for c in work.values() for r in c if '-j' in r):refuse('chain in use')
+                del work[chain]
+            elif op=='-A':work[chain].append(rule)
+            elif op=='-I':
+                position=int(rule[0]) if rule and rule[0].isdigit() else 1
+                work[chain].insert(position-1,rule[1:] if rule and rule[0].isdigit() else rule)
+            elif op=='-D':
+                if rule not in work[chain]:refuse('rule does not exist')
+                work[chain].remove(rule)
+            elif op=='-C':
+                if rule not in work[chain]:refuse('rule does not exist')
+            else:raise RuntimeError(words)
+    if work is not None:refuse('missing COMMIT')
 elif name in ('iptables','ip6tables','iptables-save','ip6tables-save'):
     table='filter'
     mode=read('iptables-wait.json','legacy')
@@ -203,12 +326,36 @@ elif name in ('iptables','ip6tables','iptables-save','ip6tables-save'):
         print('Another app is currently holding the xtables lock.',file=sys.stderr);sys.exit(4)
     db=read('firewall.json',{})
     family=name.split('-')[0]; key=family+':'+table
-    chains=db.setdefault(key,{c:[] for c in ['INPUT','OUTPUT','FORWARD','PREROUTING','POSTROUTING']})
     if name.endswith('-save'):
-        print('*'+table)
-        for chain,rules in chains.items():
-            for rule in rules:print('-A '+chain+' '+' '.join(rule))
-        print('COMMIT');sys.exit(0)
+        if read('iptables-list-exit.json',0) or family in read('save-fail.json',[]):sys.exit(4)
+        builtin=('INPUT','OUTPUT','FORWARD','PREROUTING','POSTROUTING')
+        daemon=read('daemon-hooks.json',['filter','nat']) if family=='iptables' else []
+        if '-t' in sys.argv[1:]:
+            if family=='ip6tables' and table=='nat' and read('nat6-missing.json',False):sys.exit(1)
+            tables=[table]
+        else:tables=sorted({k.split(':',1)[1] for k in db if k.startswith(family+':')}|({'filter','nat'} if family=='iptables' else set()))
+        # A table holding a target iptables-save has no library for: the
+        # listing stops there, cut short.
+        unprintable=[t for t in read('unprintable-tables.json',[]) if t.startswith(family+':')]
+        if unprintable and ('-t' not in sys.argv[1:] or family+':'+table in unprintable):
+            print('*'+unprintable[0].split(':',1)[1]);print(':INPUT ACCEPT [0:0]');sys.exit(1)
+        # A listing that ends well yet lacks a table or a COMMIT.
+        malformed=read('save-malformed.json',{})
+        for t in tables:
+            how=malformed.get(family+':'+t)
+            if how=='empty':continue
+            chains=db.get(family+':'+t) or {c:[] for c in builtin}
+            print('*'+t)
+            for chain in chains:print(':'+chain+(' ACCEPT' if chain in builtin else ' -')+' [0:0]')
+            for chain,rules in chains.items():
+                for rule in rules:print('-A '+chain+' '+' '.join(rule))
+            # The daemon's rules, unless a test cleared them as a firmware rebuild would.
+            if t in daemon:
+                for chain,target in {'filter':[('INPUT','ts-input'),('FORWARD','ts-forward')],'nat':[('POSTROUTING','ts-postrouting')]}.get(t,[]):
+                    print('-A '+chain+' -j '+target)
+            if how!='no-commit':print('COMMIT')
+        sys.exit(0)
+    chains=db.setdefault(key,{c:[] for c in ['INPUT','OUTPUT','FORWARD','PREROUTING','POSTROUTING']})
     if args[:1]==['-S'] and len(args)<=2:
         if read('iptables-list-exit.json',0):sys.exit(4)
         if len(args)==2 and args[1] not in chains:sys.exit(1)
@@ -343,7 +490,8 @@ class BackendTests(unittest.TestCase):
         self.command = self.mock / "mock-command"
         self.command.write_text(MOCK.replace("#!/usr/bin/env python3", "#!" + sys.executable + " -S"))
         self.command.chmod(0o755)
-        for name in ("dbus", "nvram", "flock", "curl", "cru", "iptables", "ip6tables", "iptables-save", "ip6tables-save", "ip"):
+        for name in ("dbus", "nvram", "flock", "curl", "cru", "iptables", "ip6tables", "iptables-save", "ip6tables-save",
+                     "iptables-restore", "ip6tables-restore", "ip"):
             (self.mock / name).symlink_to(self.command)
         (self.ks / "bin/tsks-helper").symlink_to(self.command)
         for name in ("tailscale", "tailscaled"):
@@ -362,6 +510,13 @@ class BackendTests(unittest.TestCase):
                            node_id="node-original", have_node_key=True,
                            app_connector={"advertise": False, "tags": [], "assigned_domains": [], "wildcards": 0, "learned": {}, "error": ""})
         self.write("status.json", self.status)
+        # The kernel parameters as tailscaled 1.98 and later leave them.
+        conf = self.base / "proc/sys/net/ipv4/conf/all"
+        conf.mkdir(parents=True)
+        # A kernel parameter answers only the first read: the shell, which
+        # reads a byte at a time, sees the value without its newline.
+        (conf / "src_valid_mark").write_text("1")
+        (conf / "rp_filter").write_text("1")
         self.shell(":")
 
     def tearDown(self):
@@ -380,6 +535,23 @@ class BackendTests(unittest.TestCase):
         data = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
         return [args for command, args in data if name is None or command == name]
 
+    def prefs_edits(self):
+        """The arguments of every preference edit, by name."""
+        names = ("socket", "routes", "exit", "connector", "accept", "dns", "relay")
+        return [dict(zip(names, args[1:], strict=True)) for args in self.calls("tsks-helper") if args[0] == "apply-prefs"]
+
+    def fields_read(self):
+        """Every JSON field the scripts read through the helper, in order."""
+        fields = []
+        for args in self.calls("tsks-helper"):
+            if args[0] == "json-get":
+                fields.append(args[2])
+            elif args[0] == "json-vars":
+                fields += [arg.split("=", 1)[1] for arg in args[1:] if not arg.startswith("@")]
+            elif args[0] == "status" and "--vars" in args:
+                rest = args[args.index("--vars") + 2:]
+                fields += [arg.split("=", 1)[1] for arg in rest if not arg.startswith("@")]
+        return fields
     def shell(self, code, check=True):
         source = '. "$TSKS_ROOT/scripts/tailscale_lib.sh"; ts_init || exit; ' + code
         result = subprocess.run([SHELL, "-c", source], env=self.env, text=True, capture_output=True, timeout=40)
@@ -403,7 +575,8 @@ class BackendTests(unittest.TestCase):
         return len(path.read_text().splitlines()) if path.exists() else 0
 
     def rule_changes(self):
-        return [args for args in self.calls("iptables") if "-S" not in args and args != ["--help"]]
+        changes = [args for args in self.calls("iptables") if "-S" not in args and args != ["--help"]]
+        return changes + [args for args in self.calls("iptables-restore") if args != ["--help"]]
 
     def events(self):
         path = self.run / "events.log"
@@ -444,18 +617,59 @@ class BackendTests(unittest.TestCase):
         for name in ("od", "mkfifo", "mktemp", "timeout", "sha256sum"):
             self.assertNotEqual(self.shell("which " + name, check=False).returncode, 0)
 
-    def test_firewall_legacy_commands_are_bounded_without_wait_option(self):
+    def test_firewall_changes_are_one_bounded_restore_per_family(self):
+        self.shell("ts_firewall_apply")
+        self.shell("ts_firewall_apply")
+        # IPv6 applies its filter rules and the LAN's masquerading separately:
+        # a kernel without IPv6 NAT must not stop the filter rules.
+        for family, per_apply in (("iptables", 1), ("ip6tables", 2)):
+            # The rules go in with iptables-restore; the commands stay unused.
+            self.assertEqual(self.calls(family), [])
+            restores = self.calls(family + "-restore")
+            # The wait option is read from the help once per boot, then cached.
+            self.assertEqual(restores.count(["--help"]), 1)
+            self.assertEqual([args for args in restores if args != ["--help"]], [["--noflush"]] * 2 * per_apply)
+            # Each listing names the two tables the plugin uses.
+            self.assertEqual(self.calls(family + "-save"), [["-t", "filter"], ["-t", "nat"]] * 2)
+        # Every rule change still has a deadline: the helper is started once per
+        # listing or transaction, never once per rule or per table.
+        listed = [args for args in self.calls("tsks-helper") if args[0] == "timeout" and args[2] == "sh"]
+        self.assertEqual([args[-3] for args in listed], ["iptables-save", "ip6tables-save"] * 2)
+        bounded = [args for args in self.calls("tsks-helper") if args[0] == "timeout" and args[2].startswith(("iptables", "ip6tables"))]
+        transactions, probes = 2 + 4, 1 + 1
+        self.assertEqual(len(bounded), transactions + probes)
+        for args in listed + bounded:
+            self.assertEqual(args[1], "3" if args[-1] == "--help" else "5")
+
+    def test_firewall_restore_waits_for_the_lock_when_it_can(self):
+        for mode in ("wait", "seconds"):
+            with self.subTest(mode=mode):
+                self.write("iptables-wait.json", mode)
+                (self.mock / "calls.jsonl").unlink(missing_ok=True)
+                for cache in self.run.glob("restore-wait-*"):
+                    cache.unlink()
+                self.shell("ts_firewall_apply")
+                for family, count in (("iptables", 1), ("ip6tables", 2)):
+                    restores = [args for args in self.calls(family + "-restore") if args != ["--help"]]
+                    self.assertEqual(restores, [["-w", "--noflush"]] * count)
+
+    def test_unlisted_tables_fall_back_to_bounded_commands(self):
+        # A table iptables-save cannot finish, such as one holding a target
+        # without its library, is changed one command at a time, as before.
+        self.write("save-fail.json", ["iptables", "ip6tables"])
         self.shell("ts_firewall_apply; ts_firewall_apply")
         for family in ("iptables", "ip6tables"):
             calls = self.calls(family)
             self.assertEqual(calls.count(["--help"]), 1)
             self.assertFalse(any("-w" in args for args in calls))
+            self.assertEqual([args for args in self.calls(family + "-restore") if args != ["--help"]], [])
         firewall_calls = [args for args in self.calls("tsks-helper") if args[0] == "timeout" and args[2].startswith(("iptables", "ip6tables"))]
         self.assertTrue(firewall_calls)
         for args in firewall_calls:
             self.assertEqual(args[1], "3" if args[-1] == "--help" else "5")
-
-    def test_firewall_wait_option_is_advertised_and_bounded(self):
+        fw = self.read("firewall.json")
+        self.assertEqual(fw["iptables:filter"]["INPUT"], [["-j", "TSKS_INPUT"]])
+        self.assertEqual(fw["iptables:nat"]["POSTROUTING"], [["-j", "TSKS_POSTROUTING"]])
         for mode in ("wait", "seconds"):
             with self.subTest(mode=mode):
                 self.write("iptables-wait.json", mode)
@@ -465,6 +679,103 @@ class BackendTests(unittest.TestCase):
                     calls = [args for args in self.calls(family) if args != ["--help"]]
                     self.assertTrue(calls)
                     self.assertTrue(all(args[0] == "-w" and args[1] != "2" for args in calls))
+
+    def test_a_failed_restore_is_redone_one_command_at_a_time(self):
+        self.write("restore-fail.json", "iptables:nat")
+        self.shell("ts_firewall_apply")
+        fw = self.read("firewall.json")
+        self.assertEqual(fw["iptables:nat"]["TSKS_POSTROUTING"], [["-s", "192.168.50.0/24", "-o", "tailscale0", "-j", "MASQUERADE"]])
+        self.assertEqual(fw["iptables:filter"]["INPUT"], [["-j", "TSKS_INPUT"]])
+        self.assertTrue(self.calls("iptables"))
+        self.assertTrue((self.run / "firewall-status.json").exists())
+
+    def test_restore_commits_each_table_whole_and_keeps_other_rules(self):
+        foreign = ["-o", "eth0", "-j", "FULLCONENAT"]
+        self.write("firewall.json", {"iptables:nat": {"INPUT": [], "OUTPUT": [], "FORWARD": [], "PREROUTING": [],
+                   "POSTROUTING": [["-j", "TSKS_POSTROUTING"], ["-j", "FCONE_POST"], ["-j", "TSKS_POSTROUTING"]],
+                   "FCONE_POST": [foreign]},
+                   "iptables:filter": {"INPUT": [["-i", "lo", "-j", "ACCEPT"], ["-j", "TSKS_INPUT"]], "OUTPUT": [],
+                   "FORWARD": [], "PREROUTING": [], "POSTROUTING": [], "TSKS_INPUT": [["-j", "DROP"]]}})
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_ipv6_enable": "0"})
+        self.shell("ts_firewall_apply")
+        restore = (self.run / "restore-iptables").read_text().splitlines()
+        self.assertEqual(restore, [
+            "*filter", ":TSKS_INPUT - [0:0]", ":TSKS_OUTPUT - [0:0]", ":TSKS_FORWARD - [0:0]",
+            # A listed jump is only checked, where it stands.
+            "-C INPUT -j TSKS_INPUT", "-I OUTPUT 1 -j TSKS_OUTPUT", "-I FORWARD 1 -j TSKS_FORWARD",
+            "-A TSKS_FORWARD -i tailscale0 -o br0 -j ACCEPT", "-A TSKS_FORWARD -i br0 -o tailscale0 -j ACCEPT", "COMMIT",
+            "*nat", ":TSKS_POSTROUTING - [0:0]", ":TSKS_PREROUTING - [0:0]",
+            "-D POSTROUTING -j TSKS_POSTROUTING", "-D POSTROUTING -j TSKS_POSTROUTING", "-A POSTROUTING -j TSKS_POSTROUTING",
+            "-I PREROUTING 1 -j TSKS_PREROUTING",
+            "-A TSKS_POSTROUTING -s 192.168.50.0/24 -o tailscale0 -j MASQUERADE",
+            "-A TSKS_PREROUTING -i tailscale0 -d 100.64.2.3/32 -j DNAT --to-destination 192.168.50.1", "COMMIT"])
+        fw = self.read("firewall.json")
+        # The existing jump stays where it was; the old rules are replaced.
+        self.assertEqual(fw["iptables:filter"]["INPUT"], [["-i", "lo", "-j", "ACCEPT"], ["-j", "TSKS_INPUT"]])
+        self.assertEqual(fw["iptables:filter"]["TSKS_INPUT"], [])
+        self.assertEqual(fw["iptables:nat"]["POSTROUTING"], [["-j", "FCONE_POST"], ["-j", "TSKS_POSTROUTING"]])
+        self.assertEqual(fw["iptables:nat"]["FCONE_POST"], [foreign])
+        # Removal deletes the jumps and chains it listed, nothing else.
+        self.shell("ts_firewall_remove")
+        fw = self.read("firewall.json")
+        self.assertEqual(fw["iptables:nat"]["POSTROUTING"], [["-j", "FCONE_POST"]])
+        self.assertEqual(fw["iptables:filter"]["INPUT"], [["-i", "lo", "-j", "ACCEPT"]])
+        self.assertNotIn("TSKS_INPUT", fw["iptables:filter"])
+        self.assertNotIn("TSKS_POSTROUTING", fw["iptables:nat"])
+
+    def test_another_programs_unprintable_table_hides_neither_filter_nor_nat(self):
+        # Only filter and nat are listed: a rule in mangle that iptables-save
+        # cannot print neither forces the commands nor hides the daemon rules.
+        self.write("unprintable-tables.json", ["iptables:mangle", "ip6tables:raw"])
+        self.shell("ts_firewall_apply")
+        self.assertEqual([args for args in self.calls("iptables") if args != ["--help"]], [])
+        self.assertTrue([args for args in self.calls("iptables-restore") if args != ["--help"]])
+        self.assertEqual(self.shell("ts_hooks_read && ts_hook filter INPUT ts-input && echo listed").stdout.strip(), "listed")
+        # A table the plugin uses that cannot be listed still counts as unknown.
+        self.write("unprintable-tables.json", ["iptables:nat"])
+        self.assertNotEqual(self.shell("ts_hooks_read", check=False).returncode, 0)
+        # IPv6 NAT may be absent; a nat table the kernel has must be listed.
+        self.write("unprintable-tables.json", [])
+        self.write("nat6-missing.json", True)
+        self.assertEqual(self.shell("ts_save ip6tables && echo saved").stdout.strip(), "saved")
+        proc_net = self.base / "proc/net"
+        proc_net.mkdir(parents=True, exist_ok=True)
+        (proc_net / "ip6_tables_names").write_text("filter\nnat\n")
+        self.assertNotEqual(self.shell("ts_save ip6tables", check=False).returncode, 0)
+
+    def test_a_listing_missing_a_table_or_a_commit_is_never_used(self):
+        for malformed in ({"iptables:nat": "empty"}, {"iptables:filter": "no-commit"}, {"iptables:nat": "no-commit"}):
+            with self.subTest(malformed=malformed):
+                self.write("save-malformed.json", malformed)
+                self.assertNotEqual(self.shell("ts_save iptables", check=False).returncode, 0)
+                self.assertFalse((self.run / "save-iptables").exists())
+        self.write("save-malformed.json", {})
+        self.assertEqual(self.shell("ts_save iptables && echo saved").stdout.strip(), "saved")
+
+    def test_a_jump_removed_after_the_listing_is_put_back_by_the_commands(self):
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_ipv6_enable": "0"})
+        self.shell("ts_firewall_apply")
+        self.assertIn(["-j", "TSKS_INPUT"], self.read("firewall.json")["iptables:filter"]["INPUT"])
+        # The jump goes between the listing and the restore: the restore's
+        # check fails as a whole, and the commands read the table again.
+        self.write("vanish-before-restore.json", {"family": "iptables", "table": "filter", "chain": "INPUT", "rule": ["-j", "TSKS_INPUT"]})
+        (self.mock / "calls.jsonl").unlink(missing_ok=True)
+        self.shell("ts_firewall_apply")
+        self.assertFalse((self.mock / "vanish-before-restore.json").exists())
+        self.assertIn(["-j", "TSKS_INPUT"], self.read("firewall.json")["iptables:filter"]["INPUT"])
+        self.assertTrue([args for args in self.calls("iptables") if args[:2] == ["-I", "INPUT"] or args[2:4] == ["-I", "INPUT"]])
+
+    def test_a_rule_removed_above_a_listed_jump_keeps_the_jump_ahead_of_the_rest(self):
+        # Another program removes the rule above the jump between the listing
+        # and the restore: the jump keeps its place ahead of the final DROP.
+        self.write("firewall.json", {"iptables:filter": {"INPUT": [["-i", "lo", "-j", "ACCEPT"], ["-j", "TSKS_INPUT"], ["-j", "DROP"]],
+                   "OUTPUT": [], "FORWARD": [], "PREROUTING": [], "POSTROUTING": [], "TSKS_INPUT": []}})
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_ipv6_enable": "0"})
+        self.write("vanish-before-restore.json", {"family": "iptables", "table": "filter", "chain": "INPUT", "rule": ["-i", "lo", "-j", "ACCEPT"]})
+        self.shell("ts_firewall_apply")
+        self.assertFalse((self.mock / "vanish-before-restore.json").exists())
+        self.assertEqual(self.read("firewall.json")["iptables:filter"]["INPUT"], [["-j", "TSKS_INPUT"], ["-j", "DROP"]])
+        self.assertEqual([args for args in self.calls("iptables") if args != ["--help"]], [])
 
     def test_firewall_failed_help_probe_does_not_guess_options_or_mutate(self):
         self.write("iptables-wait.json", "help-failed")
@@ -497,6 +808,7 @@ class BackendTests(unittest.TestCase):
         self.write("daemon-hooks.json", [])
         self.entry("tailscale_config", "start_nat")
         self.assertEqual(self.calls("tailscale"), [])
+        self.assertEqual(self.prefs_edits(), [])
         self.assertEqual(self.calls("tailscaled"), [])
         self.assertEqual(self.calls("cru"), [])
 
@@ -537,6 +849,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.recoveries(), 0)
         self.assertEqual(self.calls("tailscaled"), [])
         self.assertEqual(self.calls("tailscale"), [])
+        self.assertEqual(self.prefs_edits(), [])
 
     def test_failed_address_refresh_retries_same_address_without_restart(self):
         self.write("config.json", {"tailscale_enable": "1", "tailscale_watchdog_enable": "0"})
@@ -791,12 +1104,10 @@ class BackendTests(unittest.TestCase):
         state.write_bytes(b"secret-persisted-identity\x00prefs")
         self.shell("ts_pid_alive() { return 0; }; ts_start")
         self.assertEqual(state.read_bytes(), b"secret-persisted-identity\x00prefs")
-        args = self.calls("tailscale")[0]
-        self.assertIn("--netfilter-mode=on", args)
-        self.assertIn("--auto-update=false", args)
-        self.assertIn("--update-check=false", args)
-        self.assertIn("--accept-dns=false", args)
-        self.assertFalse(any("--reset" in a for a in args))
+        # The helper's one masked edit leaves every other preference alone;
+        # its fields are checked in cmd/tsks-helper/prefs_test.go.
+        self.assertEqual([edit["dns"] for edit in self.prefs_edits()], ["0"])
+        self.assertEqual(self.calls("tailscale"), [])
         self.assertEqual(self.calls("tailscaled"), [])
         self.assertIn("* * * * *", self.calls("cru")[-1][-1])
 
@@ -819,18 +1130,16 @@ class BackendTests(unittest.TestCase):
                     # A nonempty state file is not evidence of a logged-in identity.
                     (self.ks / "configs/tailscale/tailscaled.state").write_text("{}")
                     self.shell("ts_pid_alive() { return 0; }; ts_start " + startup)
-                    calls = self.calls("tailscale")
-                    self.assertEqual(len(calls), 1)
-                    args = calls[0]
-                    self.assertEqual(args[1], "set")
-                    for flag in ("--auto-update=false", "--update-check=false", "--advertise-exit-node=true", "--advertise-connector=false"):
-                        self.assertIn(flag, args)
-                    self.assertIn("--accept-dns=false", args)
+                    edits = self.prefs_edits()
+                    self.assertEqual(len(edits), 1)
+                    self.assertEqual((edits[0]["socket"], edits[0]["exit"], edits[0]["connector"], edits[0]["dns"], edits[0]["relay"]),
+                                     (str(self.run / "tailscaled.sock"), "1", "0", "0", "off"))
+                    self.assertEqual(self.calls("tailscale"), [])
                     sequence = [json.loads(line) for line in (self.mock / "calls.jsonl").read_text().splitlines()]
                     connect = [i for i, (name, argv) in enumerate(sequence) if name == "tsks-helper" and argv[0] == "connect"]
                     self.assertEqual(len(connect), 1 if startup == "manual" else 0)
                     if connect:
-                        set_index = next(i for i, (name, argv) in enumerate(sequence) if name == "tailscale")
+                        set_index = next(i for i, (name, argv) in enumerate(sequence) if name == "tsks-helper" and argv[0] == "apply-prefs")
                         self.assertLess(set_index, connect[0])
                         self.assertEqual(sequence[connect[0]][1], ["connect", str(self.run / "tailscaled.sock")])
 
@@ -844,10 +1153,11 @@ class BackendTests(unittest.TestCase):
                 self.shell("ts_pid_alive() { return 0; }; ts_daemon_start; ts_config_read; ts_cron; ts_firewall_apply")
                 self.assertEqual(state.read_bytes(), identity)
                 self.assertEqual(self.calls("tailscale"), [])
+                self.assertEqual(self.prefs_edits(), [])
                 self.assertFalse(any(args[0] == "connect" for args in self.calls("tsks-helper")))
         self.assertFalse(any(args[0] != "get" for args in self.calls("dbus")))
         self.assertTrue(self.calls("cru"))
-        self.assertTrue(self.calls("iptables"))
+        self.assertTrue(self.calls("iptables-restore"))
 
     def test_dns_setting_is_applied_for_new_and_existing_identities(self):
         for have_key in (False, True):
@@ -857,18 +1167,14 @@ class BackendTests(unittest.TestCase):
                     self.write("status.json", dict(self.status, have_node_key=have_key))
                     self.write("config.json", {"tailscale_enable": "1", "tailscale_accept_dns": setting})
                     self.shell("ts_pid_alive() { return 0; }; ts_start automatic")
-                    calls = self.calls("tailscale")
-                    self.assertEqual(len(calls), 1)
-                    self.assertIn("--accept-dns=" + ("true" if setting == "1" else "false"), calls[0])
-                    self.assertIn("--auto-update=false", calls[0])
-                    self.assertIn("--update-check=false", calls[0])
+                    self.assertEqual([edit["dns"] for edit in self.prefs_edits()], [setting])
                     self.assertFalse(any(args[0] == "connect" for args in self.calls("tsks-helper")))
 
     def test_advertised_routes_merge_lan_and_custom_without_duplicates(self):
         self.write("config.json", {"tailscale_enable": "1", "tailscale_custom_routes_enable": "1",
             "tailscale_custom_routes": "119.188.240.179/32,192.168.50.0/24,2001:0DB8:0:0::/64,119.188.240.179/32"})
         self.shell("ts_pid_alive() { return 0; }; ts_start")
-        self.assertIn("--advertise-routes=192.168.50.0/24,119.188.240.179/32,2001:db8::/64", self.calls("tailscale")[0])
+        self.assertEqual(self.prefs_edits()[0]["routes"], "192.168.50.0/24,119.188.240.179/32,2001:db8::/64")
         log = (self.run / "events.log").read_text()
         self.assertIn("已宣告 3 条网段", log)
         self.assertNotIn("2001:0DB8:0:0::/64", log)
@@ -880,7 +1186,7 @@ class BackendTests(unittest.TestCase):
         self.write("config.json", {"tailscale_enable": "1", "tailscale_custom_routes_enable": "1",
                                   "tailscale_custom_routes": ",".join(routes)})
         self.shell("ts_pid_alive() { return 0; }; ts_start")
-        self.assertIn("--advertise-routes=192.168.50.0/24," + ",".join(routes), self.calls("tailscale")[0])
+        self.assertEqual(self.prefs_edits()[0]["routes"], "192.168.50.0/24," + ",".join(routes))
         self.assertIn("已宣告 33 条网段", (self.run / "events.log").read_text())
 
     def test_custom_routes_work_without_reading_lan_configuration(self):
@@ -888,14 +1194,14 @@ class BackendTests(unittest.TestCase):
             "tailscale_custom_routes_enable": "1", "tailscale_custom_routes": "119.188.240.179/32,2001:db8::/64"})
         self.write("nvram.json", {})
         self.shell("ts_pid_alive() { return 0; }; ts_lan() { return 99; }; ts_start")
-        self.assertIn("--advertise-routes=119.188.240.179/32,2001:db8::/64", self.calls("tailscale")[0])
+        self.assertEqual(self.prefs_edits()[0]["routes"], "119.188.240.179/32,2001:db8::/64")
 
     def test_disabled_custom_routes_are_retained_but_not_advertised(self):
         original = {"tailscale_enable": "1", "tailscale_advertise_routes": "0",
             "tailscale_custom_routes_enable": "0", "tailscale_custom_routes": "119.188.240.179/32", "tailscale_app_connector": "0"}
         self.write("config.json", original)
         self.shell("ts_pid_alive() { return 0; }; ts_start")
-        self.assertIn("--advertise-routes=", self.calls("tailscale")[0])
+        self.assertEqual(self.prefs_edits()[0]["routes"], "")
         self.assertEqual(self.read("config.json"), original)
 
     def test_corrupt_saved_routes_block_start_even_when_disabled(self):
@@ -905,16 +1211,53 @@ class BackendTests(unittest.TestCase):
                                           "tailscale_custom_routes": value})
                 result = self.shell("ts_pid_alive() { return 0; }; ts_start", check=False)
                 self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.prefs_edits(), [])
                 self.assertEqual(self.calls("tailscale"), [])
                 self.assertEqual(self.calls("tailscaled"), [])
                 self.assertIn("设置值无效", (self.run / "events.log").read_text())
+
+    def test_unchanged_custom_routes_are_validated_once(self):
+        # The page reads the settings every few seconds while it is open.
+        config = {"tailscale_enable": "1", "tailscale_custom_routes_enable": "1",
+                  "tailscale_custom_routes": "119.188.240.179/32,2001:0DB8:0:0::/64"}
+        read = 'ts_config_read && printf "%s" "$CUSTOM_ROUTES"'
+        validations = lambda: len([args for args in self.calls("tsks-helper") if args[0] == "routes"])
+        self.write("config.json", config)
+        for expected in (1, 0, 0):
+            (self.mock / "calls.jsonl").unlink(missing_ok=True)
+            self.assertEqual(self.shell(read).stdout, "119.188.240.179/32,2001:db8::/64")
+            self.assertEqual(validations(), expected)
+        # A changed list is validated again, and a corrupt one every time.
+        for value, result in (("119.188.240.179/32", "119.188.240.179/32"), ("119.188.240.179/32\n", None),
+                              ("119.188.240.179/32\n", None)):
+            with self.subTest(value=value):
+                (self.mock / "calls.jsonl").unlink(missing_ok=True)
+                self.write("config.json", dict(config, tailscale_custom_routes=value))
+                output = self.shell(read, check=False)
+                self.assertEqual(output.stdout if output.returncode == 0 else None, result)
+                self.assertEqual(validations(), 1)
+        # A cache cut short, such as by a full /tmp, is no match: a list it
+        # would have widened is validated again.
+        self.write("config.json", dict(config, tailscale_custom_routes="119.188.240.179/32"))
+        (self.run / "routes-valid").write_text("119.188.240.179/32,2001:db8::/64\n119.188.240.179/32")
+        (self.mock / "calls.jsonl").unlink(missing_ok=True)
+        self.assertEqual(self.shell(read).stdout, "119.188.240.179/32")
+        self.assertEqual(validations(), 1)
+        self.assertEqual((self.run / "routes-valid").read_text(), "119.188.240.179/32\n119.188.240.179/32\n")
+        self.assertEqual(list(self.run.glob(".routes-valid.*")), [])
+        # Each writer fills a file of its own, never a name another one holds.
+        (self.run / "routes-valid").unlink()
+        (self.run / "routes-valid.new").mkdir()
+        self.assertEqual(self.shell(read).stdout, "119.188.240.179/32")
+        self.assertEqual((self.run / "routes-valid").read_text(), "119.188.240.179/32\n119.188.240.179/32\n")
+        self.assertEqual(list(self.run.glob(".routes-valid.*")), [])
 
     def test_route_status_is_copied_as_one_structured_object(self):
         routes = {"advertised": ["119.188.240.179/32", "2001:db8::/64"], "primary": ["119.188.240.179/32"]}
         self.write("status.json", dict(self.status, routes=routes))
         result = json.loads(self.shell("ts_status_json").stdout)
         self.assertEqual(result["routes"], routes)
-        fields = [args[2] for args in self.calls("tsks-helper") if args[0] == "json-get"]
+        fields = self.fields_read()
         self.assertEqual(fields.count("routes"), 1)
         self.assertFalse(any(field.startswith("routes.") for field in fields))
         self.write("status.json", None)
@@ -926,14 +1269,14 @@ class BackendTests(unittest.TestCase):
                 (self.mock / "calls.jsonl").unlink(missing_ok=True)
                 self.write("config.json", {"tailscale_enable": "1"})
                 self.write("status.json", dict(self.status, app_connector={"advertise": enabled}))
-                self.write("routes-plan.json", "keep")
+                self.write("apply-prefs.json", "keep off")
                 self.shell("ts_pid_alive() { return 0; }; ts_start")
                 self.assertEqual(self.read("config.json")["tailscale_app_connector"], "1" if enabled else "0")
                 sequence = [json.loads(line) for line in (self.mock / "calls.jsonl").read_text().splitlines()]
                 migration = next(i for i, (name, args) in enumerate(sequence) if name == "dbus" and args[0] == "set")
-                edit = next(i for i, (name, args) in enumerate(sequence) if name == "tailscale")
+                edit = next(i for i, (name, args) in enumerate(sequence) if name == "tsks-helper" and args[0] == "apply-prefs")
                 self.assertLess(migration, edit)
-                self.assertIn("--advertise-connector=" + str(enabled).lower(), self.calls("tailscale")[0])
+                self.assertEqual([e["connector"] for e in self.prefs_edits()], ["1" if enabled else "0"])
                 self.assertFalse(any(args[0] in ("appc-current", "appc-prime") for args in self.calls("tsks-helper")))
                 self.assertIn("已沿用核心当前的应用连接器设置：" + ("开启" if enabled else "关闭"),
                               (self.run / "events.log").read_text())
@@ -945,11 +1288,11 @@ class BackendTests(unittest.TestCase):
                 result = self.shell("ts_pid_alive() { return 0; }; ts_start", check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("tailscale_app_connector", self.read("config.json"))
-                self.assertEqual(self.calls("tailscale"), [])
+                self.assertEqual(self.prefs_edits(), [])
         self.write("status.json", self.status)
         self.env["DBUS_FAIL_ONCE_KEY"] = "tailscale_app_connector"
         self.assertNotEqual(self.shell("ts_pid_alive() { return 0; }; ts_start", check=False).returncode, 0)
-        self.assertEqual(self.calls("tailscale"), [])
+        self.assertEqual(self.prefs_edits(), [])
 
     def test_existing_connector_key_is_authoritative_and_not_migrated(self):
         for value in ("0", "1"):
@@ -957,57 +1300,57 @@ class BackendTests(unittest.TestCase):
                 (self.mock / "calls.jsonl").unlink(missing_ok=True)
                 self.write("config.json", {"tailscale_enable": "1", "tailscale_app_connector": value})
                 self.write("status.json", dict(self.status, app_connector={"advertise": value == "1"}))
-                self.write("routes-plan.json", "keep")
+                self.write("apply-prefs.json", "keep off")
                 self.shell("ts_pid_alive() { return 0; }; ts_start")
                 self.assertEqual([args for args in self.calls("dbus") if args[0] != "get"], [])
                 self.assertFalse(any(args[0] in ("appc-current", "appc-prime") for args in self.calls("tsks-helper")))
-                self.assertIn("--advertise-connector=" + ("true" if value == "1" else "false"), self.calls("tailscale")[0])
+                self.assertEqual([e["connector"] for e in self.prefs_edits()], [value])
 
     def test_unknown_core_connector_preference_does_not_overwrite_saved_choice(self):
         self.write("config.json", {"tailscale_enable": "1", "tailscale_app_connector": "1"})
         self.write("status.json", dict(self.status, app_connector={"advertise": None, "error": "prefs_unavailable"}))
         self.assertNotEqual(self.shell("ts_pid_alive() { return 0; }; ts_start", check=False).returncode, 0)
         self.assertEqual(self.read("config.json")["tailscale_app_connector"], "1")
-        self.assertEqual(self.calls("tailscale"), [])
+        self.assertEqual(self.prefs_edits(), [])
 
-    def test_routes_plan_controls_both_route_flags_and_preserves_helper_list(self):
-        for plan in ("keep", "set\t", "set\t192.168.50.0/24,203.0.113.7/32,2001:db8::7/128"):
-            with self.subTest(plan=plan):
+    def test_one_preference_edit_gets_the_managed_routes_and_its_result_drives_priming(self):
+        for result in ("keep off", "set off", "keep unsupported", "set unsupported"):
+            with self.subTest(result=result):
                 (self.mock / "calls.jsonl").unlink(missing_ok=True)
                 self.write("config.json", {"tailscale_enable": "1", "tailscale_app_connector": "1", "tailscale_exit_node": "1"})
                 self.write("status.json", dict(self.status, app_connector={"advertise": True}))
-                self.write("routes-plan.json", plan)
+                self.write("apply-prefs.json", result)
                 self.shell("ts_pid_alive() { return 0; }; ts_start")
-                args = self.calls("tailscale")[0]
-                self.assertEqual(len(self.calls("tailscale")), 1)
-                route_flags = [a for a in args if a.startswith(("--advertise-exit-node=", "--advertise-routes="))]
-                self.assertEqual(route_flags, [] if plan == "keep" else
-                                 ["--advertise-exit-node=true", "--advertise-routes=" + plan.split("\t")[1]])
-                planner = [a for a in self.calls("tsks-helper") if a[0] == "routes-plan"]
-                self.assertEqual(planner, [["routes-plan", str(self.run / "tailscaled.sock"), "192.168.50.0/24", "1", "1"]])
+                self.assertEqual(self.calls("tailscale"), [])
+                self.assertEqual([(e["socket"], e["routes"], e["exit"], e["connector"], e["relay"]) for e in self.prefs_edits()],
+                                 [(str(self.run / "tailscaled.sock"), "192.168.50.0/24", "1", "1", "off")])
                 prime = [a for a in self.calls("tsks-helper") if a[0] == "appc-prime"]
-                self.assertEqual(len(prime), 0 if plan == "keep" else 1)
+                self.assertEqual(len(prime), 1 if result.startswith("set ") else 0)
 
     def test_first_connector_enable_primes_even_without_route_edit(self):
         self.write("config.json", {"tailscale_enable": "1", "tailscale_app_connector": "1"})
-        self.write("routes-plan.json", "keep")
+        self.write("apply-prefs.json", "keep off")
         self.shell("ts_pid_alive() { return 0; }; ts_start")
         self.assertEqual(len([a for a in self.calls("tsks-helper") if a[0] == "appc-prime"]), 1)
-        self.assertFalse(any(a.startswith("--advertise-routes=") for a in self.calls("tailscale")[0]))
 
-    def test_disabled_connector_never_primes_and_routes_plan_errors_fail_start(self):
+    def test_disabled_connector_never_primes_and_preference_edit_errors_fail_start(self):
         self.write("config.json", {"tailscale_enable": "1", "tailscale_app_connector": "0"})
         self.shell("ts_pid_alive() { return 0; }; ts_start")
         self.assertFalse(any(a[0] == "appc-prime" for a in self.calls("tsks-helper")))
-        (self.mock / "calls.jsonl").unlink()
-        self.write("routes-plan-exit.json", 1)
-        self.assertNotEqual(self.shell("ts_pid_alive() { return 0; }; ts_start", check=False).returncode, 0)
-        self.assertEqual(self.calls("tailscale"), [])
-        self.assertIn("无法读取当前宣告列表，未应用设置", (self.run / "events.log").read_text())
-        self.write("routes-plan-exit.json", 0)
-        self.write("routes-plan.json", "unexpected")
-        self.assertNotEqual(self.shell("ts_pid_alive() { return 0; }; ts_start", check=False).returncode, 0)
-        self.assertEqual(self.calls("tailscale"), [])
+        for exit_code, output, message in ((3, "", "无法读取核心当前的设置，未应用设置"),
+                                           (4, "", "无法应用 Tailscale 设置，请检查本机服务状态"),
+                                           (1, "", "无法应用 Tailscale 设置，请检查本机服务状态"),
+                                           (0, "unexpected", "无法确认 Tailscale 设置的结果，请查看诊断摘要")):
+            with self.subTest(exit_code=exit_code, output=output):
+                (self.mock / "calls.jsonl").unlink(missing_ok=True)
+                (self.run / "events.log").unlink(missing_ok=True)
+                self.write("apply-prefs-exit.json", exit_code)
+                self.write("apply-prefs.json", output)
+                self.assertNotEqual(self.shell("ts_pid_alive() { return 0; }; ts_start", check=False).returncode, 0)
+                self.assertEqual(len(self.prefs_edits()), 1)
+                self.assertFalse(any(a[0] in ("connect", "appc-prime") for a in self.calls("tsks-helper")))
+                self.assertEqual(self.calls("iptables-restore"), [])
+                self.assertIn(message, (self.run / "events.log").read_text())
 
     def test_connector_prime_failure_is_visible_but_does_not_fail_start(self):
         self.write("config.json", {"tailscale_enable": "1", "tailscale_app_connector": "1"})
@@ -1033,17 +1376,41 @@ class BackendTests(unittest.TestCase):
         self.write("status.json", dict(self.status, app_connector=appc))
         result = json.loads(self.shell("ts_status_json").stdout)
         self.assertEqual(result["app_connector"], appc)
-        fields = [a[2] for a in self.calls("tsks-helper") if a[0] == "json-get"]
+        fields = self.fields_read()
         self.assertEqual(fields.count("app_connector"), 1)
-        self.assertFalse(any(a[0] in ("appc-current", "appc-prime", "routes-plan") for a in self.calls("tsks-helper")))
+        self.assertFalse(any(a[0] in ("appc-current", "appc-prime", "apply-prefs") for a in self.calls("tsks-helper")))
         self.write("status.json", None)
         unknown = json.loads(self.shell("ts_status_json").stdout)["app_connector"]
         self.assertIsNone(unknown["advertise"])
         self.assertTrue(unknown["error"])
 
+    def test_boot_entry_is_a_manual_start_that_connects_a_device_not_connected(self):
+        # The firmware runs init.d/S96tailscale.sh with no argument at boot.
+        boot = [SHELL, str(ROOT / "plugin/init.d/S96tailscale.sh")]
+        self.env["MOCK_DAEMON"] = "1"
+        try:
+            # The second boot finds the daemon still running and keeps it.
+            for status, connects, daemons in ((dict(self.status, want_running=False, backend_state="Stopped"), True, 1),
+                                              (dict(self.status, want_running=True, backend_state="Running"), False, 0)):
+                with self.subTest(backend=status["backend_state"]):
+                    (self.mock / "calls.jsonl").unlink(missing_ok=True)
+                    self.write("status.json", status)
+                    result = subprocess.run(boot, env=self.env, text=True, capture_output=True, timeout=60)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(self.calls("tailscaled")), daemons)
+                    helper = [args[0] for args in self.calls("tsks-helper")]
+                    self.assertEqual(helper.count("connect"), 1 if connects else 0)
+                    if connects:
+                        self.assertLess(helper.index("apply-prefs"), helper.index("connect"))
+        finally:
+            pidfile = self.run / "tailscaled.pid"
+            if pidfile.exists():
+                try:os.kill(int(pidfile.read_text()), 15)
+                except ProcessLookupError:pass
+
     def test_running_manual_start_does_not_connect(self):
         self.shell("ts_pid_alive() { return 0; }; ts_start manual")
-        self.assertEqual(len(self.calls("tailscale")), 1)
+        self.assertEqual(len(self.prefs_edits()), 1)
         self.assertFalse(any(args[0] == "connect" for args in self.calls("tsks-helper")))
 
     def test_json_scalar_fast_path_preserves_escaping_and_unicode(self):
@@ -1075,7 +1442,7 @@ class BackendTests(unittest.TestCase):
         result = self.shell("ts_pid_alive() { return 0; }; ts_start manual", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("无法发起连接或登录", (self.run / "events.log").read_text())
-        self.assertEqual(len(self.calls("tailscale")), 1)
+        self.assertEqual(len(self.prefs_edits()), 1)
         self.assertEqual(self.calls("iptables"), [])
 
     def test_daemon_logger_lifecycle_and_children_release_lock(self):
@@ -1255,6 +1622,102 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(net["interfaces"][0]["ip"], "100.64.2.3")
         self.assertEqual(net["interfaces"][0]["rx"], 12000000000000)
 
+    def test_page_reads_start_few_helper_processes(self):
+        # The compressed helper takes 0.2-0.3 s to start on a router; the page
+        # polls these two entries all the time it is open.
+        statistics = self.base / "sys/class/net/tailscale0/statistics"
+        statistics.mkdir(parents=True)
+        (statistics / "rx_bytes").write_text("5\n")
+        (statistics / "tx_bytes").write_text("7\n")
+        (self.ks / "tailscale/available.json").write_text('{"version":"1.106.3","build":"r3","arch":"arm64"}')
+        for entry in ("tailscale_fettle", "tailscale_tsnets"):
+            with self.subTest(entry=entry):
+                (self.mock / "calls.jsonl").unlink(missing_ok=True)
+                self.entry(entry, "123456789012345")
+                self.assertEqual([args[0] for args in self.calls("tsks-helper")], ["status"])
+                self.assertEqual(self.calls("cat"), [])
+        self.assertEqual(self.read("reply.json")["interfaces"][0], {"if": "tailscale0", "ip": "100.64.2.3", "rx": 5, "tx": 7})
+
+    def helper_starts(self, action):
+        """The helper processes one action starts, named by subcommand."""
+        (self.mock / "calls.jsonl").unlink(missing_ok=True)
+        action()
+        return [args[0] if args[0] != "timeout" else "timeout " + Path(args[2]).name
+                for args in self.calls("tsks-helper")]
+
+    def applied_with_lan6(self):
+        self.write("lan6.json", {"br0": ["2001:db8:1:2::1/64"]})
+        self.shell("ts_lock; ts_firewall_apply; ts_unlock")
+        self.tick(19000)
+
+    # Budgets measured for 3.6.0; each start takes 0.2-0.3 s on a router.
+    def test_healthy_watchdog_tick_starts_at_most_four_helper_processes(self):
+        # One LocalAPI sample, then the policy rules and both firewall families.
+        self.applied_with_lan6()
+        starts = self.helper_starts(lambda: self.tick(20000))
+        self.assertLessEqual(len(starts), 4, starts)
+
+    def test_nat_event_starts_at_most_nine_helper_processes(self):
+        self.applied_with_lan6()
+        starts = self.helper_starts(lambda: self.entry("tailscale_config", "start_nat"))
+        self.assertLessEqual(len(starts), 9, starts)
+
+    def test_applying_settings_while_running_starts_at_most_twenty_four_helper_processes(self):
+        # The page's own submission, with the service running: the daemon is
+        # stopped and started again, as on a router.
+        self.env["MOCK_DAEMON"] = "1"
+        try:
+            self.write("lan6.json", {"br0": ["2001:db8:1:2::1/64"]})
+            self.write("config.json", {"tailscale_enable": "1", "tailscale_watchdog_enable": "1", "tailscale_app_connector": "0"})
+            self.shell("ts_lock; ts_start; ts_unlock")
+            self.tick(19000)
+            starts = self.helper_starts(lambda: self.entry("tailscale_config", "123456", "web_submit", "11111010001010", routes_wire("")))
+            self.assertEqual(json.loads((self.web / "tailscale3_123456.json").read_text())["state"], "success")
+            self.assertLessEqual(len(starts), 24, starts)
+            # A new daemon was started, with one preference edit and no CLI.
+            self.assertEqual((starts.count("udp-free"), starts.count("apply-prefs")), (1, 1))
+            self.assertEqual(self.calls("tailscale"), [])
+        finally:
+            self.end_mock_daemon()
+
+    def test_diagnostics_start_at_most_three_helper_processes(self):
+        self.applied_with_lan6()
+        starts = self.helper_starts(lambda: self.entry("tailscale_diagnostics", "000555"))
+        self.assertLessEqual(len(starts), 3, starts)
+
+    def test_job_progress_is_published_without_the_helper(self):
+        self.shell('ts_job_begin 000777 && ts_job_write running checking "正在检查：中文 消息" && '
+                   'ts_job_log "第一行" && ts_job_log "第二行"')
+        self.assertEqual(self.calls("tsks-helper"), [])
+        job = json.loads((self.web / "tailscale3_000777.json").read_text())
+        self.assertEqual((job["state"], job["phase"], job["message"]), ("running", "checking", "正在检查：中文 消息"))
+        lines = (self.web / "tailscale3_000777.log").read_text().splitlines()
+        self.assertEqual([line.split(" ", 1)[1] for line in lines], ["已接收操作请求", "第一行", "第二行"][-len(lines):])
+        for name in ("tailscale3_000777.json", "tailscale3_000777.log"):
+            self.assertEqual((self.web / name).stat().st_mode & 0o777, 0o644)
+        self.assertEqual(sorted(path.name for path in self.web.iterdir()), ["tailscale3_000777.json", "tailscale3_000777.log"])
+        # A message that needs escapes still goes through the helper.
+        self.shell('TS_JOB=000777; ts_job_write running checking "带 \\"引号\\" 的消息"')
+        self.assertEqual(json.loads((self.web / "tailscale3_000777.json").read_text())["message"], '带 "引号" 的消息')
+        self.assertEqual([args[0] for args in self.calls("tsks-helper")], ["quote"])
+
+    def test_temporary_files_skip_names_that_already_exist(self):
+        first, second, pid = self.shell(
+            'ln -s "$RUN/target" "$RUN/t.$$.0"; : >"$RUN/t.$$.1"; '
+            'a=$(ts_temp "$RUN/t.XXXXXX") && b=$(ts_temp "$RUN/t.XXXXXX") && printf "%s\\n%s\\n%s\\n" "$a" "$b" "$$"'
+        ).stdout.split()
+        self.assertEqual((Path(first).name, Path(second).name), (f"t.{pid}.2", f"t.{pid}.3"))
+        self.assertFalse((self.run / "target").exists())
+        self.assertTrue((self.run / f"t.{pid}.0").is_symlink())
+        self.assertNotEqual(self.shell('ts_temp "$RUN/no-template"', check=False).returncode, 0)
+        self.assertEqual(self.calls("tsks-helper"), [])
+        # A FIFO in a candidate's place is skipped, not opened: the open would
+        # wait for a reader and hold the operation lock.
+        os.mkfifo(self.web.parent / "fifo-probe")
+        name, pid = self.shell('mkdir -p "$WEB"; mv "$WEB/../fifo-probe" "$WEB/.t.$$.0" && '
+                               'a=$(ts_temp "$WEB/.t.XXXXXX") && printf "%s\\n%s\\n" "$a" "$$"').stdout.split()
+        self.assertEqual(Path(name).name, f".t.{pid}.1")
+
     def test_core_update_status_uses_exact_validated_target(self):
         data = self.ks / "tailscale"
         shutil.rmtree(data / "current")
@@ -1352,6 +1815,7 @@ class BackendTests(unittest.TestCase):
         job = json.loads((self.web / "tailscale3_000123.json").read_text())
         self.assertEqual((job["state"], job["id"]), ("success", "000123"))
         self.assertEqual(list(self.web.glob(".tailscale3*")), [])
+        self.assertEqual(list(self.run.glob(".job.*")), [])
         self.assertEqual((self.web / "tailscale3_000123.json").stat().st_mode & 0o777, 0o644)
 
     def test_connection_details_returns_job_ack_and_bounded_sanitized_log(self):
@@ -1363,12 +1827,45 @@ class BackendTests(unittest.TestCase):
         self.assertEqual((job["state"], job["id"]), ("success", "000124"))
         self.assertIn("test-device", (self.web / "tailscale3_000124.log").read_text())
         helper_calls = self.calls("tsks-helper")
-        self.assertIn(["temp", str(self.run / "status-result.XXXXXX")], helper_calls)
+        # The shell creates its temporary files itself.
+        self.assertFalse(any(args[0] == "temp" for args in helper_calls))
         self.assertIn(["timeout", "15", str(self.ks / "tailscale/current/tailscale"),
                        "--socket=" + str(self.run / "tailscaled.sock"), "status"], helper_calls)
-        self.assertIn(["log", str(self.web / "tailscale3_000124.log"), "65536"], helper_calls)
+        self.assertIn(["log", str(self.run / "job-000124.log"), "65536"], helper_calls)
         self.assertEqual(self.read("config.json"), original)
         self.assertEqual(list(self.run.glob("status-result.*")), [])
+
+    def test_network_check_publishes_the_helper_summary_after_the_two_local_checks(self):
+        self.write("https.json", 0)
+        self.entry("tailscale_ncheck", "000126")
+        self.assertEqual(self.read("reply.json"), {"accepted": True, "job_id": "000126"})
+        job = json.loads((self.web / "tailscale3_000126.json").read_text())
+        self.assertEqual((job["state"], job["message"]), ("success", "网络检查已完成，详细结果见下方日志"))
+        log = (self.web / "tailscale3_000126.log").read_text().splitlines()
+        # The two checks keep their timestamps; the helper's summary follows them.
+        self.assertEqual([line.split(" ", 1)[1] for line in log[-4:-2]], ["本机服务状态：Running", "互联网连接与 HTTPS 证书校验通过"])
+        self.assertEqual(log[-2:], ["Tailscale 网络探测结果", "IPv4：可用，公网地址 192.0.2.10（探测连接在公网上的端口为 41641）"])
+        self.assertIn(["netcheck", str(self.run / "tailscaled.sock"), str(self.ks / "tailscale/current/tailscale"),
+                       str(self.run / "job-000126.log")], self.calls("tsks-helper"))
+        # The status sample and the probe: two helper starts, none to publish.
+        self.assertEqual([args[0] for args in self.calls("tsks-helper")], ["status", "netcheck"])
+        self.assertEqual(self.calls("tailscale"), [])
+        self.write("break-public-log.json", True)
+        self.entry("tailscale_ncheck", "000129", check=False)
+        job = json.loads((self.web / "tailscale3_000129.json").read_text())
+        self.assertEqual((job["state"], job["message"]), ("failed", "网络检查已完成，但无法显示结果，请稍后重试"))
+        self.write("break-public-log.json", False)
+        for code, message in ((1, "网络探测失败：fixture"), (124, "网络探测超时：25 秒内没有完成，请检查联网状态后重试")):
+            with self.subTest(code=code):
+                self.write("netcheck-exit.json", code)
+                self.assertNotEqual(self.entry("tailscale_ncheck", "000127", check=False).returncode, 0)
+                job = json.loads((self.web / "tailscale3_000127.json").read_text())
+                self.assertEqual((job["state"], job["message"]), ("failed", "网络探测未完成，原因见下方日志"))
+                self.assertEqual((self.web / "tailscale3_000127.log").read_text().splitlines()[-1], message)
+        # Without a task the summary is printed.
+        self.write("netcheck-exit.json", 0)
+        result = self.entry("tailscale_ncheck")
+        self.assertIn("Tailscale 网络探测结果", result.stdout)
 
     def test_connection_details_cli_or_log_failure_is_terminal_failure(self):
         for failure in ("cli_exit.json", "log_exit.json"):
@@ -1400,6 +1897,15 @@ class BackendTests(unittest.TestCase):
         self.shell('ts_job_begin 7; i=0; while [ "$i" -lt 100 ]; do ts_job_log "$(printf "%0500d" 0)"; i=$((i+1)); done')
         self.assertLessEqual((self.run / "events.log").stat().st_size, 32768)
         self.assertLessEqual((self.web / "tailscale3_7.log").stat().st_size, 32768)
+        # 24 jobs are kept in all, the newest one included, in RUN as in WEB;
+        # the oldest go even when their record was never written.
+        (self.run / "job-6.log").write_text("no record\n")
+        os.utime(self.run / "job-6.log", (1, 1))
+        self.shell('i=100; while [ "$i" -lt 124 ]; do ts_job_begin "$i" || exit; i=$((i+1)); done')
+        self.assertEqual(sorted(path.name for path in self.web.glob("tailscale3_*.json")),
+                         sorted(f"tailscale3_{i}.json" for i in range(100, 124)))
+        self.assertEqual(sorted(path.name for path in self.run.glob("job-*.log")), sorted(f"job-{i}.log" for i in range(100, 124)))
+        self.assertEqual(len(list(self.run.glob("job-*.json"))), 24)
 
     def test_seven_bit_snapshot_is_applied_under_lock_in_documented_order(self):
         self.env["REQUIRE_CONFIG_LOCK"] = "1"
@@ -1475,14 +1981,13 @@ class BackendTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(self.read("config.json"), {"tailscale_enable": old_enabled,
                                      "tailscale_app_connector": "1" if old_connector else "0"})
-                    calls = self.calls("tailscale")
-                    self.assertIn("--advertise-connector=" + str(not old_connector).lower(), calls[0])
+                    self.assertEqual(self.prefs_edits()[0]["connector"], new_connector)
                     # A stopped old service is not restarted by rollback; its
                     # next normal start must still use the original choice.
                     config = self.read("config.json"); config["tailscale_enable"] = "1"
                     self.write("config.json", config)
                     self.shell('ts_pid_alive() { return 0; }; ts_start')
-                    self.assertIn("--advertise-connector=" + str(old_connector).lower(), self.calls("tailscale")[-1])
+                    self.assertEqual(self.prefs_edits()[-1]["connector"], "1" if old_connector else "0")
                     self.assertEqual(self.read("status.json")["app_connector"]["advertise"], old_connector)
 
     def test_connector_rollback_migration_write_failure_is_reported(self):
@@ -1616,6 +2121,7 @@ class BackendTests(unittest.TestCase):
         self.assertIn("已恢复原无效网段设置", (self.run / "events.log").read_text())
         self.assertNotEqual(self.shell("ts_start", check=False).returncode, 0)
         self.assertEqual(self.calls("tailscale"), [])
+        self.assertEqual(self.prefs_edits(), [])
 
     def test_invalid_snapshots_never_write_dbus(self):
         original = self.read("config.json")
@@ -1648,6 +2154,7 @@ class BackendTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.read("config.json"), original)
         self.assertEqual(self.calls("tailscale"), [])
+        self.assertEqual(self.prefs_edits(), [])
         self.assertEqual(json.loads((self.web / "tailscale3_203.json").read_text())["state"], "failed")
 
     def test_failed_service_action_restores_settings_and_previous_running_state(self):
@@ -1714,6 +2221,54 @@ class BackendTests(unittest.TestCase):
         (self.web / "tailscale3_301.log").symlink_to(victim)
         self.assertNotEqual(self.shell('TS_JOB=301; ts_job_log hello', check=False).returncode, 0)
         self.assertEqual(victim.read_text(), "private-content")
+
+    def test_a_run_directory_that_is_a_link_or_no_directory_is_never_used(self):
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        elsewhere.chmod(0o755)
+        shutil.rmtree(self.run)
+        self.run.symlink_to(elsewhere)
+        self.assertNotEqual(self.shell("echo used", check=False).returncode, 0)
+        self.assertEqual(elsewhere.stat().st_mode & 0o777, 0o755)
+        self.run.unlink()
+        self.run.write_text("")
+        self.assertNotEqual(self.shell("echo used", check=False).returncode, 0)
+        self.run.unlink()
+        self.assertEqual(self.shell("echo used").stdout, "used\n")
+        self.assertEqual(self.run.stat().st_mode & 0o777, 0o700)
+
+    def test_job_files_in_web_are_only_ever_replaced(self):
+        # Another program puts a hard link to a private file in a public
+        # copy's place: the copy is replaced, never read, so nothing of the
+        # private file is published and the file itself stays as it was.
+        self.shell("ts_job_begin 302; ts_job_log first")
+        private = self.run / "private"
+        private.write_text("secret-content\n")
+        for suffix in ("log", "json"):
+            public = self.web / f"tailscale3_302.{suffix}"
+            public.unlink()
+            os.link(private, public)
+        self.shell("TS_JOB=302; ts_job_log second; ts_job_write success complete done")
+        log = (self.web / "tailscale3_302.log").read_text()
+        self.assertNotIn("secret-content", log)
+        self.assertEqual([line.split(" ", 1)[1] for line in log.splitlines()], ["first", "second"])
+        self.assertEqual(json.loads((self.web / "tailscale3_302.json").read_text())["state"], "success")
+        self.assertEqual(private.read_text(), "secret-content\n")
+        # The job status reads the record in RUN, not the public copy.
+        (self.web / "tailscale3_302.json").unlink()
+        os.link(private, self.web / "tailscale3_302.json")
+        self.entry("tailscale_job", "9", "302")
+        self.assertEqual(self.read("reply.json")["state"], "success")
+        self.assertEqual(sorted(path.name for path in self.run.glob(".job.*")), [])
+        # A copy that cannot be replaced fails the write, yet the record the
+        # job status reads still reaches its end state.
+        self.shell("ts_job_begin 303")
+        (self.web / "tailscale3_303.json").unlink()
+        (self.web / "tailscale3_303.json").mkdir()
+        self.assertNotEqual(self.shell("TS_JOB=303; ts_job_write success complete done", check=False).returncode, 0)
+        self.entry("tailscale_job", "9", "303")
+        self.assertEqual(self.read("reply.json")["state"], "success")
+        self.assertEqual(sorted(path.name for path in self.run.glob(".job.*")), [])
 
     LAN_RULES = {
         "-4": [["pref", "5271", "nop"], ["pref", "5268", "to", "100.64.0.0/10", "iif", "br0", "goto", "5270"],
@@ -1978,8 +2533,12 @@ class BackendTests(unittest.TestCase):
         self.assertIn("局域网设备的路由规则未能删除，重启路由器后会消失", result.stderr)
 
     def test_a_jump_restored_as_fast_as_it_is_removed_does_not_hold_the_lock(self):
+        # One iptables-restore deletes exactly the jumps it listed, so only the
+        # one-command-at-a-time fallback can meet a program that keeps adding
+        # the jump back: it stops after 16 deletions.
         self.write("lan6.json", {"br0": ["2001:db8:1:2::1/64"]})
         self.shell("ts_firewall_apply")
+        self.write("save-fail.json", ["ip6tables"])
         self.write("ipt-restored.json", "ip6tables:nat:POSTROUTING")
         deletes = lambda: len([args for args in self.calls("ip6tables") if args[-4:] == ["-D", "POSTROUTING", "-j", "TSKS_POSTROUTING"]])
         before = deletes()
@@ -2152,12 +2711,22 @@ class BackendTests(unittest.TestCase):
         self.tick(20060)
         self.assertIn(["-j", "TSKS_POSTROUTING"], self.read("firewall.json")["ip6tables:nat"]["POSTROUTING"])
         self.assertEqual(self.events().count("插件防火墙规则已被固件重建清除，已重新应用"), 1)
+        # A rule ip6tables-save cannot print in the IPv6 filter table hides
+        # neither the nat table nor its lost hook.
+        self.write("unprintable-tables.json", ["ip6tables:filter"])
+        fw = self.read("firewall.json")
+        fw["ip6tables:nat"]["POSTROUTING"] = []
+        self.write("firewall.json", fw)
+        self.assertEqual(self.shell("ts_hooks_read && ! ts_plugin_hooks_present && echo missing").stdout, "missing\n")
+        self.write("unprintable-tables.json", [])
+        self.tick(20090)
+        self.assertIn(["-j", "TSKS_POSTROUTING"], self.read("firewall.json")["ip6tables:nat"]["POSTROUTING"])
         # Without IPv6 NAT there is no hook to look for.
         self.write("nat6-missing.json", True)
         self.shell("ts_firewall_apply")
         self.assertFalse((self.run / "firewall-nat6").exists())
         self.tick(20120)
-        self.assertEqual(self.events().count("插件防火墙规则已被固件重建清除"), 1)
+        self.assertEqual(self.events().count("插件防火墙规则已被固件重建清除"), 2)
         self.assertEqual(self.recoveries(), 0)
 
     def test_direct_protocols_leave_lan_traffic_to_remote_routes_unchanged(self):
@@ -2267,6 +2836,7 @@ class BackendTests(unittest.TestCase):
         self.assertFalse((self.run / "appc-periodic").exists())
         self.assertEqual(self.recoveries(), 0)
         self.assertEqual(self.calls("tailscale"), [])
+        self.assertEqual(self.prefs_edits(), [])
 
     def test_periodic_learning_reports_failures_and_denials_once(self):
         self.write("config.json", {"tailscale_enable": "1", "tailscale_watchdog_enable": "0", "tailscale_app_connector": "1",
@@ -2476,6 +3046,517 @@ class BackendTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.read("config.json"), config)
                 self.assertFalse((self.run / "config.port.previous").exists())
+
+    # Transparent-proxy compatibility mode and peer relay: bits 13 and 14 of
+    # the snapshot, the relay port as a fifth web_submit argument.
+    def svm(self):
+        return (self.base / "proc/sys/net/ipv4/conf/all/src_valid_mark").read_text().strip()
+
+    def end_mock_daemon(self):
+        """Ends the mock daemon as the kernel would end a process."""
+        pidfile = self.run / "tailscaled.pid"
+        if pidfile.exists():
+            pid = int(pidfile.read_text())
+            try:os.kill(pid, 15)
+            except ProcessLookupError:pass
+            # An ended process has no command line, even before its parent reaps
+            # it. In a container the test runner is PID 1 and reaps no orphan.
+            shutil.rmtree(self.base / "proc" / str(pid), ignore_errors=True)
+
+    def restart_mock_daemon(self):
+        """Stops the service after its daemon ended, so the next start starts a new one."""
+        self.end_mock_daemon()
+        self.shell("ts_lock; ts_stop; ts_unlock")
+
+    def job(self, job_id):
+        return json.loads((self.web / f"tailscale3_{job_id}.json").read_text())
+
+    def test_new_settings_have_defaults_and_are_validated_without_evaluation(self):
+        self.assertEqual(self.shell('ts_config_read && printf "%s %s %s" "$COMPAT" "$RELAY" "$RELAY_PORT"').stdout, "1 0 22913")
+        payload = "$(touch " + str(self.base / "pwned") + ")"
+        for value, valid in (("22913", True), ("1024", True), ("65535", True), ("1023", False), ("65536", False),
+                             ("022913", False), ("22913 ", False), ("abc", False), (payload, False)):
+            with self.subTest(relay_port=value):
+                # A relay that is off still needs a valid port, as a disabled route list must be valid.
+                self.write("config.json", {"tailscale_enable": "1", "tailscale_relay_port": value})
+                result = self.shell('ts_config_read && printf "%s" "$RELAY_PORT"', check=False)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+                if valid:
+                    self.assertEqual(result.stdout, value)
+        for key in ("tailscale_proxy_compat", "tailscale_relay_enable"):
+            for value in ("2", payload):
+                with self.subTest(key=key, value=value):
+                    self.write("config.json", {"tailscale_enable": "1", key: value})
+                    self.assertNotEqual(self.shell("ts_config_read", check=False).returncode, 0)
+        self.assertFalse((self.base / "pwned").exists())
+        # The relay cannot share the UDP port; a relay that is off uses none.
+        for relay, valid in (("0", True), ("1", False)):
+            with self.subTest(relay=relay):
+                self.write("config.json", {"tailscale_enable": "1", "tailscale_port": "30000", "tailscale_relay_port": "30000",
+                                           "tailscale_relay_enable": relay})
+                self.assertEqual(self.shell("ts_config_read", check=False).returncode == 0, valid)
+
+    def test_fourteen_bit_submissions_save_the_new_switches_and_a_changed_relay_port_under_lock(self):
+        self.env["REQUIRE_CONFIG_LOCK"] = "1"
+        self.write("config.json", {"tailscale_enable": "0"})
+        self.entry("tailscale_config", "270", "web_submit", "01010101110101", routes_wire(""), "-", "30001")
+        config = self.read("config.json")
+        self.assertEqual((config["tailscale_proxy_compat"], config["tailscale_relay_enable"], config["tailscale_relay_port"]),
+                         ("0", "1", "30001"))
+        self.assertNotIn("tailscale_port", config)
+        self.assertEqual(self.job("270")["state"], "success")
+        # Unchanged ports are left out, or sent as "-".
+        for args in ((), ("-",), ("-", "-"), ("41641",), ("41641", "-")):
+            with self.subTest(args=args):
+                self.write("config.json", {"tailscale_enable": "0", "tailscale_relay_port": "30001"})
+                self.entry("tailscale_config", "271", "web_submit", "01010101110110", routes_wire(""), *args)
+                config = self.read("config.json")
+                self.assertEqual(config["tailscale_relay_port"], "30001")
+                self.assertEqual(config.get("tailscale_port"), "41641" if "41641" in args else None)
+                self.assertEqual((config["tailscale_proxy_compat"], config["tailscale_relay_enable"]), ("1", "0"))
+        self.assertFalse(list(self.run.glob("config.*")))
+
+    def test_fourteen_bit_arguments_and_relay_ports_are_validated_before_any_write(self):
+        original = {"tailscale_enable": "0", "tailscale_relay_port": "30001"}
+        cases = [(("01010101110101",), "invalid_config_snapshot"),
+                 (("01010101110101", routes_wire(""), "-", "30002", "extra"), "invalid_config_snapshot"),
+                 (("0101010111010", routes_wire("")), "invalid_config_snapshot"),
+                 # The older widths are as before: no "-" and no relay port.
+                 (("010101011101", routes_wire(""), "-"), "invalid_port"),
+                 (("010101011101", routes_wire(""), "41641", "30002"), "invalid_config_snapshot"),
+                 (("01010101110101", routes_wire(""), "0"), "invalid_port")]
+        cases += [(("01010101110101", routes_wire(""), "-", port), "invalid_relay_port")
+                  for port in ("1023", "65536", "022913", "abc", " 30002", "$(id)", "")]
+        for args, error in cases:
+            with self.subTest(args=args):
+                self.write("config.json", original)
+                self.assertNotEqual(self.entry("tailscale_config", "272", "web_submit", *args, check=False).returncode, 0)
+                self.assertEqual(self.read("reply.json"), {"accepted": False, "error": error})
+                self.assertEqual(self.read("config.json"), original)
+                self.assertFalse((self.web / "tailscale3_272.json").exists())
+
+    def test_a_relay_port_equal_to_the_udp_port_is_refused_while_the_relay_is_on(self):
+        # A seven-bit snapshot cannot change a port, but the check reads the
+        # saved values for every width.
+        conflicting = {"tailscale_enable": "0", "tailscale_relay_enable": "1", "tailscale_port": "30000", "tailscale_relay_port": "30000"}
+        self.write("config.json", conflicting)
+        self.assertNotEqual(self.entry("tailscale_config", "280", "web_submit", "0101010", check=False).returncode, 0)
+        self.assertEqual(self.read("reply.json"), {"accepted": False, "error": "relay_port_conflict"})
+        self.assertEqual(self.read("config.json"), conflicting)
+        self.assertFalse((self.web / "tailscale3_280.json").exists())
+        cases = (({}, ("01010101110101", routes_wire(""), "30000", "30000"), True),
+                 ({"tailscale_port": "30000"}, ("01010101110101", routes_wire(""), "-", "30000"), True),
+                 ({"tailscale_port": "30000", "tailscale_relay_port": "30000"}, ("01010101110101", routes_wire("")), True),
+                 # A page from before 3.6.0 moves the UDP port onto the relay's.
+                 ({"tailscale_relay_enable": "1", "tailscale_relay_port": "30000"}, ("010101011101", routes_wire(""), "30000"), True),
+                 ({}, ("01010101110100", routes_wire(""), "30000", "30000"), False))
+        for saved, args, refused in cases:
+            with self.subTest(saved=saved, args=args):
+                original = {"tailscale_enable": "0", **saved}
+                self.write("config.json", original)
+                result = self.entry("tailscale_config", "273", "web_submit", *args, check=False)
+                if refused:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(self.read("reply.json"), {"accepted": False, "error": "relay_port_conflict"})
+                    self.assertEqual(self.read("config.json"), original)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.read("config.json")["tailscale_relay_port"], "30000")
+
+    def test_a_taken_relay_port_is_refused_when_the_relay_turns_on_or_moves(self):
+        self.write("udp-busy.json", {"30001": "ipv4", "30002": "ipv6"})
+        off = {"tailscale_enable": "0", "tailscale_relay_port": "30001"}
+        self.write("config.json", off)
+        self.assertNotEqual(self.entry("tailscale_config", "274", "web_submit", "01010101110101", routes_wire(""), check=False).returncode, 0)
+        self.assertEqual(self.job("274")["message"], "中继端口 30001 已被其他程序占用，未应用设置；请换一个端口")
+        self.assertEqual(self.read("config.json"), off)
+        # A relay that stays on is not checked: its daemon holds the port.
+        on = dict(off, tailscale_relay_enable="1")
+        self.write("config.json", on)
+        self.entry("tailscale_config", "275", "web_submit", "01010101110101", routes_wire(""))
+        # Moving it checks the new port, in the same helper start as a changed UDP port.
+        self.write("config.json", on)
+        (self.mock / "calls.jsonl").unlink(missing_ok=True)
+        self.assertNotEqual(self.entry("tailscale_config", "276", "web_submit", "01010101110101", routes_wire(""), "41641", "30002",
+                                       check=False).returncode, 0)
+        self.assertEqual(self.job("276")["message"], "中继端口 30002 已被其他程序占用，未应用设置；请换一个端口")
+        self.assertEqual([args for args in self.calls("tsks-helper") if args[0] == "udp-free"], [["udp-free", "41641", "30002"]])
+        self.assertEqual(self.read("config.json"), on)
+        # Swapping the two ports checks neither: the daemon holds both.
+        self.write("udp-busy.json", ["30001", "30003"])
+        self.write("config.json", dict(on, tailscale_port="30003"))
+        (self.mock / "calls.jsonl").unlink(missing_ok=True)
+        self.entry("tailscale_config", "277", "web_submit", "01010101110101", routes_wire(""), "30001", "30003")
+        self.assertEqual([args for args in self.calls("tsks-helper") if args[0] == "udp-free"], [])
+        config = self.read("config.json")
+        self.assertEqual((config["tailscale_port"], config["tailscale_relay_port"]), ("30001", "30003"))
+        # A check that gives no answer does not count as a free port.
+        self.write("config.json", off)
+        self.write("udp-error.json", ["30005"])
+        self.assertNotEqual(self.entry("tailscale_config", "278", "web_submit", "01010101110101", routes_wire(""), "-", "30005",
+                                       check=False).returncode, 0)
+        self.assertEqual(self.job("278")["message"], "无法检查中继端口 30005 是否被占用，未应用设置；请稍后重试")
+        self.assertEqual(self.read("config.json"), off)
+
+    def test_a_failed_apply_restores_the_previous_relay_settings_exactly(self):
+        for saved in (None, "30001", "bad", "bad\n"):
+            with self.subTest(saved=saved):
+                config = {"tailscale_enable": "0", "tailscale_app_connector": "0", "tailscale_proxy_compat": "1"}
+                if saved is not None:
+                    config["tailscale_relay_port"] = saved
+                self.write("config.json", config)
+                result = self.shell('ts_pid_alive() { return 1; }; ts_restart() { return 1; }; ts_stop() { return 0; }; '
+                                    'ID=279; ts_mutation web_submit 10000000010101 b64. - 30002', check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.read("config.json"), config)
+                self.assertFalse(list(self.run.glob("config.*")))
+
+    def test_a_valid_snapshot_repairs_a_corrupt_switch_and_a_failed_one_restores_it(self):
+        for key, corrupt in (("tailscale_proxy_compat", "2"), ("tailscale_proxy_compat", "on\n"), ("tailscale_enable", "*")):
+                with self.subTest(key=key, corrupt=corrupt):
+                    config = {"tailscale_enable": "0", key: corrupt}
+                    self.write("config.json", config)
+                    result = self.shell('ts_pid_alive() { return 1; }; ts_restart() { return 1; }; ts_stop() { return 0; }; '
+                                        'ID=281; ts_mutation web_submit 10000000010110 b64.', check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(self.read("config.json")[key], corrupt)
+                    self.assertFalse(list(self.run.glob("config.*")))
+                    # The same submission without the failure repairs it.
+                    self.entry("tailscale_config", "282", "web_submit", "00000000010110", routes_wire(""))
+                    self.assertEqual(self.read("config.json")[key], "1" if key == "tailscale_proxy_compat" else "0")
+
+    def test_compatibility_mode_starts_the_daemon_with_the_kernel_parameter_at_zero(self):
+        self.env["MOCK_DAEMON"] = "1"
+        try:
+            # An inherited variable must not reach a daemon started without the mode.
+            for compat, inherited, mark, variable in (("1", None, "0", "1"), ("0", "1", "1", None), (None, None, "0", "1")):
+                with self.subTest(compat=compat):
+                    self.env.pop("TS_DEBUG_DISABLE_SRC_VALID_MARK", None)
+                    if inherited:
+                        self.env["TS_DEBUG_DISABLE_SRC_VALID_MARK"] = inherited
+                    config = {"tailscale_enable": "1"}
+                    if compat is not None:
+                        config["tailscale_proxy_compat"] = compat
+                    self.write("config.json", config)
+                    (self.base / "proc/sys/net/ipv4/conf/all/src_valid_mark").write_text("1")
+                    self.shell("ts_lock; ts_start; ts_unlock")
+                    self.assertEqual(self.read("daemon-env.json"), {"TS_DEBUG_DISABLE_SRC_VALID_MARK": variable})
+                    self.assertEqual(self.svm(), mark)
+                    # Stopping leaves the parameter as it is.
+                    self.restart_mock_daemon()
+                    self.assertEqual(self.svm(), mark)
+            # A parameter that cannot be written is reported; the daemon still starts.
+            self.env.pop("TS_DEBUG_DISABLE_SRC_VALID_MARK", None)
+            shutil.rmtree(self.base / "proc/sys")
+            self.write("config.json", {"tailscale_enable": "1"})
+            self.shell("ts_lock; ts_start; ts_unlock")
+            self.assertIn("无法把内核参数 src_valid_mark 设为 0，透明代理兼容模式可能不起作用", self.events())
+            self.assertEqual(self.read("daemon-env.json"), {"TS_DEBUG_DISABLE_SRC_VALID_MARK": "1"})
+        finally:
+            self.end_mock_daemon()
+
+    def test_a_refused_preference_edit_is_reported_with_the_cores_reason(self):
+        self.write("apply-prefs-exit.json", 5)
+        self.write("apply-prefs-refusal.json", "Cannot advertise an exit node and use an exit node at the same time.")
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_exit_node": "1"})
+        self.assertNotEqual(self.shell("ts_pid_alive() { return 0; }; ts_start", check=False).returncode, 0)
+        self.assertIn("Tailscale 拒绝了这组设置，没有做任何改动：Cannot advertise an exit node and use an exit node at the same time.", self.events())
+        self.assertFalse((self.run / "relay-on").exists())
+
+    def test_start_writes_the_relay_port_and_marks_it_for_the_firewall(self):
+        rule = ["-p", "udp", "--dport", "30001", "-j", "ACCEPT"]
+        for relay, answer, marked, logged in (("1", None, True, False), ("0", None, False, False),
+                                              ("1", "keep unsupported", False, True), ("0", "keep unsupported", False, False)):
+            with self.subTest(relay=relay, answer=answer):
+                (self.mock / "calls.jsonl").unlink(missing_ok=True)
+                (self.run / "events.log").unlink(missing_ok=True)
+                if answer:
+                    self.write("apply-prefs.json", answer)
+                else:
+                    (self.mock / "apply-prefs.json").unlink(missing_ok=True)
+                self.write("config.json", {"tailscale_enable": "1", "tailscale_relay_port": "30001", "tailscale_relay_enable": relay})
+                # The start makes the marker, or removes one an earlier start left.
+                if marked:
+                    (self.run / "relay-on").unlink(missing_ok=True)
+                else:
+                    (self.run / "relay-on").touch()
+                self.shell("ts_pid_alive() { return 0; }; ts_start")
+                self.assertEqual(self.prefs_edits()[0]["relay"], "30001" if relay == "1" else "off")
+                self.assertEqual((self.run / "relay-on").exists(), marked)
+                self.assertEqual("当前核心不支持对等中继，需要 1.86 或更新的核心；设置已保存，更新核心后生效" in self.events(), logged)
+                self.assertEqual(rule in self.read("firewall.json")["iptables:filter"]["TSKS_INPUT"], marked)
+        # An answer without the relay's state fails the start.
+        for answer in ("set", "set maybe"):
+            with self.subTest(answer=answer):
+                self.write("apply-prefs.json", answer)
+                self.assertNotEqual(self.shell("ts_pid_alive() { return 0; }; ts_start", check=False).returncode, 0)
+
+    def test_relay_rules_follow_the_direct_protocols(self):
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_relay_enable": "1", "tailscale_relay_port": "30001",
+                                   "tailscale_ipv4_enable": "1", "tailscale_ipv6_enable": "0"})
+        # Until the core has the relay port nothing is opened.
+        self.shell("ts_firewall_apply")
+        fw = self.read("firewall.json")
+        self.assertEqual(fw["iptables:filter"]["TSKS_INPUT"], [])
+        self.assertEqual(fw["ip6tables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "22893", "-j", "DROP"]])
+        (self.run / "relay-on").touch()
+        self.shell("ts_firewall_apply")
+        fw = self.read("firewall.json")
+        self.assertEqual(fw["iptables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "30001", "-j", "ACCEPT"]])
+        self.assertEqual(fw["iptables:filter"]["TSKS_OUTPUT"], [])
+        self.assertEqual(fw["ip6tables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "22893", "-j", "DROP"],
+                                                                ["-p", "udp", "--dport", "30001", "-j", "DROP"]])
+        self.assertEqual(fw["ip6tables:filter"]["TSKS_OUTPUT"], [["-p", "udp", "--sport", "22893", "-j", "DROP"],
+                                                                 ["-p", "udp", "--sport", "30001", "-j", "DROP"]])
+        # A family in which another program held the relay port gets no relay rule.
+        (self.run / "relay-port-taken").write_text("30001 ipv6\n")
+        self.shell("ts_firewall_apply")
+        fw = self.read("firewall.json")
+        self.assertEqual(fw["iptables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "30001", "-j", "ACCEPT"]])
+        self.assertEqual(fw["ip6tables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "22893", "-j", "DROP"]])
+        # A record for another port does not count.
+        (self.run / "relay-port-taken").write_text("30009 ipv4 ipv6\n")
+        self.shell("ts_firewall_apply")
+        self.assertEqual(self.read("firewall.json")["iptables:filter"]["TSKS_INPUT"], [["-p", "udp", "--dport", "30001", "-j", "ACCEPT"]])
+
+    def test_a_relay_the_core_stopped_closes_its_port_until_it_listens_again(self):
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_relay_enable": "1", "tailscale_relay_port": "30001"})
+        rule = ["-p", "udp", "--dport", "30001", "-j", "ACCEPT"]
+        opened = lambda: rule in self.read("firewall.json")["iptables:filter"]["TSKS_INPUT"]
+        (self.run / "relay-on").touch()
+        self.shell("ts_firewall_apply")
+        self.assertTrue(opened())
+        # The control plane turns the relay off: the next minute closes its port.
+        self.write("status.json", dict(self.status, relay={"port": 30001, "listening": False, "sessions": 0}))
+        self.tick(20000)
+        self.assertFalse(opened())
+        self.assertTrue((self.run / "relay-closed").exists())
+        self.assertIn("对等中继没有在插件设置的端口上监听，已暂停放行中继端口", self.events())
+        # Later minutes change nothing while it stays off, or while it is unknown.
+        for relay in ({"port": 30001, "listening": False, "sessions": 0}, {"port": 30001, "listening": None, "sessions": None}):
+            with self.subTest(relay=relay):
+                self.write("status.json", dict(self.status, relay=relay))
+                before = len(self.rule_changes())
+                self.tick(20060)
+                self.assertEqual(len(self.rule_changes()), before)
+                self.assertFalse(opened())
+        # It listens again: the port opens again.
+        self.write("status.json", dict(self.status, relay={"port": 30001, "listening": True, "sessions": 1}))
+        self.tick(20120)
+        self.assertTrue(opened())
+        self.assertFalse((self.run / "relay-closed").exists())
+        self.assertIn("对等中继恢复监听，已重新放行中继端口", self.events())
+        # The core is given another port, such as with its CLI: the plugin's
+        # port closes, and the other one is not opened either.
+        self.write("status.json", dict(self.status, relay={"port": 30005, "listening": True, "sessions": 0}))
+        self.tick(20180)
+        self.assertFalse(opened())
+        self.assertNotIn(["-p", "udp", "--dport", "30005", "-j", "ACCEPT"], self.read("firewall.json")["iptables:filter"]["TSKS_INPUT"])
+        self.assertTrue((self.run / "relay-closed").exists())
+        # A core that cannot tell whether the relay listens, as 1.86 cannot,
+        # still names its port: another one closes the plugin's.
+        self.write("status.json", dict(self.status, relay={"port": 30001, "listening": True, "sessions": 0}))
+        self.tick(20240)
+        self.assertTrue(opened())
+        self.write("status.json", dict(self.status, relay={"port": 30005, "listening": None, "sessions": None}))
+        self.tick(20300)
+        self.assertFalse(opened())
+        # An apply that fails puts the marker back, so the next minute retries.
+        maintain = 'ts_config_read; ws_ok=true ws_ips= fw_applied= ws_relay=%s ws_relay_port=30001; ts_firewall_apply() { return 1; }; ts_firewall_maintenance "" 0'
+        self.assertNotEqual(self.shell(maintain % "true", check=False).returncode, 0)
+        self.assertTrue((self.run / "relay-closed").exists())
+        (self.run / "relay-closed").unlink()
+        self.assertNotEqual(self.shell(maintain % "false", check=False).returncode, 0)
+        self.assertFalse((self.run / "relay-closed").exists())
+        # A new start forgets a closed port; stopping forgets both markers.
+        (self.run / "relay-closed").touch()
+        self.shell("ts_pid_alive() { return 0; }; ts_start")
+        self.assertFalse((self.run / "relay-closed").exists())
+        self.assertTrue(opened())
+        (self.run / "relay-closed").touch()
+        self.shell("ts_pid_alive() { return 1; }; ts_stop")
+        self.assertFalse((self.run / "relay-closed").exists() or (self.run / "relay-on").exists())
+
+    def fake_daemon(self, sockets):
+        # A live process with tailscaled's command line and the socket
+        # inodes it holds open.
+        sleeper = subprocess.Popen(["sleep", "120"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        proc = self.base / "proc" / str(sleeper.pid)
+        (proc / "fd").mkdir(parents=True)
+        (proc / "cmdline").write_bytes(f"{self.ks}/tailscale/current/tailscaled\0--socket={self.run}/tailscaled.sock\0".encode())
+        os.symlink("/dev/null", proc / "fd" / "0")
+        for fd, inode in enumerate(sockets, 3):
+            os.symlink(f"socket:[{inode}]", proc / "fd" / str(fd))
+        (self.run / "tailscaled.pid").write_text(f"{sleeper.pid}\n")
+        return sleeper.pid
+
+    def udp_sockets(self, v4, v6):
+        header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
+        line = "  {}: {}:{:04X} {}:0000 07 00000000:00000000 00:00000000 00000000     0        0 {} 2 0000000000000000 0\n"
+        net = self.base / "proc/net"
+        net.mkdir(parents=True, exist_ok=True)
+        (net / "udp").write_text(header + "".join(line.format(i, "0" * 8, port, "0" * 8, inode) for i, (port, inode) in enumerate(v4)))
+        (net / "udp6").write_text(header + "".join(line.format(i, "0" * 32, port, "0" * 32, inode) for i, (port, inode) in enumerate(v6)))
+
+    def test_a_relay_port_another_program_holds_now_is_not_opened_there(self):
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_relay_enable": "1", "tailscale_relay_port": "30001"})
+        self.fake_daemon([1001, 1002])
+        foreign = lambda: self.shell("ts_udp_foreign 30001").stdout
+        # Sockets tailscaled holds, and another port's, are nobody else's.
+        self.udp_sockets([(30001, 1001), (22893, 3000)], [(30001, 1002)])
+        self.assertEqual(foreign(), "\n")
+        self.udp_sockets([(30001, 1001)], [(30001, 2002)])
+        self.assertEqual(foreign(), "ipv6\n")
+        self.udp_sockets([(30001, 2001)], [(30001, 1002), (30001, 2002)])
+        self.assertEqual(foreign(), "ipv4 ipv6\n")
+        # The relay pauses; meanwhile another program takes the port's IPv6
+        # socket, and the relay comes back on IPv4 alone.
+        rule = ["-p", "udp", "--dport", "30001", "-j", "ACCEPT"]
+        opened = lambda family: rule in self.read("firewall.json")[family + ":filter"]["TSKS_INPUT"]
+        (self.run / "relay-on").touch()
+        self.udp_sockets([(30001, 1001)], [(30001, 1002)])
+        self.write("status.json", dict(self.status, relay={"port": 30001, "listening": True, "sessions": 0}))
+        self.shell("ts_firewall_apply")
+        self.assertTrue(opened("iptables") and opened("ip6tables"))
+        self.udp_sockets([(30001, 1001)], [(30001, 2002)])
+        self.tick(20000)
+        self.assertTrue(opened("iptables"))
+        self.assertFalse(opened("ip6tables"))
+        self.assertEqual((self.run / "relay-foreign").read_text(), "30001 ipv6\n")
+        self.assertIn("中继端口 30001 的 IPv6 被其他程序占用，已停止在这里放行中继端口", self.events())
+        # Nothing changes while it stays so.
+        before = len(self.rule_changes())
+        self.tick(20060)
+        self.assertEqual(len(self.rule_changes()), before)
+        # The other program lets go: the family is opened again.
+        self.udp_sockets([(30001, 1001)], [(30001, 1002)])
+        self.tick(20120)
+        self.assertTrue(opened("ip6tables"))
+        self.assertFalse((self.run / "relay-foreign").exists())
+        self.assertIn("中继端口不再被其他程序占用，已恢复中继端口的规则", self.events())
+        # An apply that fails puts the record back, so the next minute retries.
+        self.udp_sockets([(30001, 1001)], [(30001, 2002)])
+        maintain = 'ts_config_read; ws_ok=true ws_ips= fw_applied= ws_relay=true ws_relay_port=30001; ts_firewall_apply() { return 1; }; ts_firewall_maintenance "" 0'
+        self.assertNotEqual(self.shell(maintain, check=False).returncode, 0)
+        self.assertFalse((self.run / "relay-foreign").exists())
+        # Without tailscaled's process nothing is known, and nothing changes.
+        (self.run / "tailscaled.pid").write_text(f"{os.getpid()}\n")
+        self.assertNotEqual(self.shell("ts_udp_foreign 30001", check=False).returncode, 0)
+        # Starting the relay again or stopping forgets the record.
+        (self.run / "relay-foreign").write_text("30001 ipv6\n")
+        self.shell("ts_pid_alive() { return 1; }; ts_stop")
+        self.assertFalse((self.run / "relay-foreign").exists())
+
+    def test_daemon_start_reports_a_relay_port_another_program_holds(self):
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_relay_enable": "1", "tailscale_relay_port": "30001",
+                                   "tailscale_ipv6_enable": "0"})
+        self.env["MOCK_DAEMON"] = "1"
+        rule = ["-p", "udp", "--dport", "30001", "-j", "ACCEPT"]
+        try:
+            for busy, message in (("ipv4", "中继端口 30001 的 IPv4 已被其他程序占用，对等中继无法启动；请在插件页面换一个端口"),
+                                  ("ipv4 ipv6", "中继端口 30001 的 IPv4 和 IPv6 已被其他程序占用，对等中继无法启动；请在插件页面换一个端口"),
+                                  ("ipv6", "中继端口 30001 的 IPv6 已被其他程序占用，对等中继只能经 IPv4 使用；请在插件页面换一个端口")):
+                with self.subTest(busy=busy):
+                    (self.run / "events.log").unlink(missing_ok=True)
+                    (self.mock / "calls.jsonl").unlink(missing_ok=True)
+                    self.write("udp-busy.json", {"30001": busy})
+                    self.shell("ts_lock; ts_start; ts_unlock")
+                    self.assertIn(message, self.events())
+                    self.assertEqual((self.run / "relay-port-taken").read_text(), "30001 " + busy + "\n")
+                    # One helper start checks both ports.
+                    self.assertEqual([args for args in self.calls("tsks-helper") if args[0] == "udp-free"], [["udp-free", "22893", "30001"]])
+                    self.assertEqual(rule in self.read("firewall.json")["iptables:filter"]["TSKS_INPUT"], "ipv4" not in busy)
+                    self.restart_mock_daemon()
+                    self.assertFalse((self.run / "relay-port-taken").exists())
+                    self.assertFalse((self.run / "relay-on").exists())
+            # A free port leaves no record; a relay that is off is not checked.
+            self.write("udp-busy.json", {})
+            (self.run / "events.log").unlink(missing_ok=True)
+            self.shell("ts_lock; ts_start; ts_unlock")
+            self.assertFalse((self.run / "relay-port-taken").exists())
+            self.assertNotIn("中继端口", self.events())
+            self.restart_mock_daemon()
+            self.write("config.json", {"tailscale_enable": "1", "tailscale_relay_port": "30001"})
+            (self.mock / "calls.jsonl").unlink(missing_ok=True)
+            self.shell("ts_lock; ts_start; ts_unlock")
+            self.assertEqual([args for args in self.calls("tsks-helper") if args[0] == "udp-free"], [["udp-free", "22893"]])
+        finally:
+            self.end_mock_daemon()
+
+    def test_status_reports_the_compatibility_mode_and_the_relay(self):
+        for version, compat, relay in (("1.106.3", True, True), ("2.0.0", True, True), ("1.104.7", False, True),
+                                       ("1.104.1-dev20261008-t9a522a978", False, True), ("1.86.0", False, True),
+                                       ("1.84.3", False, False), ("1.78.3", False, False), ("106.1", False, False)):
+            with self.subTest(version=version):
+                self.write("status.json", dict(self.status, version=version))
+                status = json.loads(self.shell("ts_status_json").stdout)
+                self.assertEqual(status["proxy_compat"], {"enabled": True, "supported": compat, "src_valid_mark": 1})
+                self.assertEqual(status["relay"], {"enabled": False, "supported": relay, "port": None, "listening": None, "sessions": None})
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_proxy_compat": "0", "tailscale_relay_enable": "1"})
+        self.write("status.json", dict(self.status, version="1.106.3", relay={"port": 22913, "listening": True, "sessions": 3}))
+        (self.base / "proc/sys/net/ipv4/conf/all/src_valid_mark").write_text("0")
+        status = json.loads(self.shell("ts_status_json").stdout)
+        self.assertEqual(status["proxy_compat"], {"enabled": False, "supported": True, "src_valid_mark": 0})
+        self.assertEqual(status["relay"], {"enabled": True, "supported": True, "port": 22913, "listening": True, "sessions": 3})
+        # Values that are not what the helper reports read as unknown.
+        self.write("status.json", dict(self.status, relay={"port": "22913; x", "listening": "yes", "sessions": -1}))
+        (self.base / "proc/sys/net/ipv4/conf/all/src_valid_mark").unlink()
+        status = json.loads(self.shell("ts_status_json").stdout)
+        self.assertIsNone(status["proxy_compat"]["src_valid_mark"])
+        self.assertEqual(status["relay"], {"enabled": True, "supported": True, "port": None, "listening": None, "sessions": None})
+        # Without any version, support is unknown.
+        self.write("status.json", {key: value for key, value in self.status.items() if key != "version"})
+        status = json.loads(self.shell("ts_status_json").stdout)
+        self.assertIsNone(status["proxy_compat"]["supported"])
+        self.assertIsNone(status["relay"]["supported"])
+
+    def test_kernel_parameters_are_read_whole(self):
+        # A kernel parameter answers only a read from its start: a script
+        # reading one with the shell's read, a byte at a time, would see its
+        # first character alone. None does.
+        for script in sorted((ROOT / "plugin/scripts").iterdir()):
+            for number, line in enumerate(script.read_text().splitlines(), 1):
+                self.assertNotRegex(line, r"\bread\b[^|;]*<\s*\"?\$TSKS_PROC/sys", f"{script.name}:{number}")
+        # A negative or several-digit value comes back whole; others do not.
+        sysctl = self.base / "proc/sys/net/ipv4/conf/all"
+        for value, expected in (("-1", "-1\n"), ("10\n", "10\n"), ("1 2", ""), ("", ""), ("-", ""), ("1-2", "")):
+            with self.subTest(value=value):
+                (sysctl / "rp_filter").write_text(value)
+                self.assertEqual(self.shell("ts_sysctl net/ipv4/conf/all/rp_filter", check=False).stdout, expected)
+
+    @unittest.skipUnless(Path("/proc/sys/kernel/pid_max").is_file(), "needs a Linux kernel's /proc")
+    def test_kernel_parameters_are_read_whole_from_a_real_kernel(self):
+        # BusyBox's suite runs on Linux: read real parameters, several digits
+        # long, as the kernel serves them.
+        self.env["TSKS_PROC"] = "/proc"
+        for name in ("kernel/pid_max", "net/ipv4/conf/all/src_valid_mark", "net/ipv4/conf/all/rp_filter"):
+            with self.subTest(name=name):
+                expected = Path("/proc/sys", name).read_text().strip()
+                self.assertEqual(self.shell("ts_sysctl " + name).stdout, expected + "\n")
+        expected = int(Path("/proc/sys/net/ipv4/conf/all/src_valid_mark").read_text())
+        self.assertEqual(json.loads(self.shell("ts_status_json").stdout)["proxy_compat"]["src_valid_mark"], expected)
+
+    def test_diagnostics_show_the_compatibility_mode_and_the_relay(self):
+        (self.base / "proc/sys/net/ipv4/conf/all/src_valid_mark").write_text("0")
+        self.write("config.json", {"tailscale_enable": "1", "tailscale_relay_enable": "1"})
+        self.write("status.json", dict(self.status, relay={"port": 22913, "listening": True, "sessions": 2}))
+        self.entry("tailscale_diagnostics", "000556")
+        log = (self.web / "tailscale3_000556.log").read_text()
+        self.assertIn("透明代理兼容模式：开启；内核参数 src_valid_mark：0，rp_filter：1", log)
+        self.assertIn("对等中继：开启，端口 22913；核心的中继端口：22913，正在监听：是，会话数：2", log)
+        # Without a sample the core's relay is unknown, not unset.
+        self.write("status.json", None)
+        self.entry("tailscale_diagnostics", "000557")
+        log = (self.web / "tailscale3_000557.log").read_text()
+        self.assertIn("核心的中继端口：未知，正在监听：未知，会话数：未知", log)
+        # A summary whose log the page cannot show failed.
+        (self.run / "daemon.log").write_text("daemon line\n")
+        self.write("break-public-log.json", True)
+        self.entry("tailscale_diagnostics", "000558", check=False)
+        job = json.loads((self.web / "tailscale3_000558.json").read_text())
+        self.assertEqual((job["state"], job["message"]), ("failed", "诊断摘要已生成，但无法显示，请稍后重试"))
 
     def test_status_reports_the_architecture_of_the_installed_core(self):
         for arch, expected in (("arm64", "arm64"), ("arm", "arm"), ("mips", ""), (None, "")):

@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestAtomicCorePointer(t *testing.T) {
@@ -53,7 +55,7 @@ func TestFirmwareFilePrimitives(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
 	seen := map[string]bool{}
-	for i := 0; i < 32; i++ {
+	for range 32 {
 		name, e := temporaryFile(filepath.Join(dir, ".status.XXXXXX"))
 		if e != nil || seen[name] || filepath.Dir(name) != dir {
 			t.Fatal(name, e)
@@ -97,5 +99,43 @@ func TestFirmwareFilePrimitives(t *testing.T) {
 		if e := run(args); e == nil {
 			t.Fatal("invalid command accepted", args)
 		}
+	}
+}
+
+func TestLogNeverFollowsALinkOrWaitsOnAFIFO(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "unrelated")
+	os.WriteFile(target, []byte("keep\n"), 0o600)
+	link := filepath.Join(dir, "job.log")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := logStream(strings.NewReader("line\n"), link, 65536); err == nil {
+		t.Fatal("wrote through a link")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep\n" {
+		t.Fatalf("link target changed: %q", b)
+	}
+	fifo := filepath.Join(dir, "fifo.log")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- logStream(strings.NewReader("line\n"), fifo, 65536) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("wrote to a FIFO")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked on a FIFO")
+	}
+	// A regular file is appended to as before.
+	file := filepath.Join(dir, "ok.log")
+	if err := logStream(strings.NewReader("one\ntwo\n"), file, 65536); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(file); string(b) != "one\ntwo\n" {
+		t.Fatalf("%q", b)
 	}
 }

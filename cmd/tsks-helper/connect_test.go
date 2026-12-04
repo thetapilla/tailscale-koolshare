@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -13,9 +14,21 @@ import (
 	"time"
 )
 
+// testSocket returns a fresh unix socket path. t.TempDir() embeds the test
+// name, which can make the path longer than the 104 bytes macOS allows.
+func testSocket(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "tsks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return filepath.Join(dir, "s")
+}
+
 func connectFixture(t *testing.T, handler http.HandlerFunc) *http.Client {
 	t.Helper()
-	socket := filepath.Join(t.TempDir(), "s")
+	socket := testSocket(t)
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)

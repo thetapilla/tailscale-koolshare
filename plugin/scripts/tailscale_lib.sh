@@ -20,6 +20,10 @@ ts_init() {
     export KSROOT DATA STATE RUN WEB HELPER SOCKET
     umask 077
     mkdir -p "$RUN" "${STATE%/*}" || return 1
+    # RUN holds the daemon's socket and the jobs' records. One made in /tmp
+    # before the plugin, by another account or as a link, is never used, and
+    # its permissions are not changed.
+    [ -d "$RUN" ] && [ ! -L "$RUN" ] && [ -O "$RUN" ] || return 1
     chmod 700 "$RUN" "${STATE%/*}" || return 1
     [ ! -d /tmp/.xt ] || export XTABLES_LIBDIR=/tmp/.xt
     TS_LOCKED=0
@@ -32,17 +36,55 @@ ts_uint() { case ${1:-} in ''|*[!0-9]*|0[0-9]*) return 1;; esac; [ "${#1}" -le 1
 ts_counter() { case ${1:-} in ''|*[!0-9]*|0[0-9]*) return 1;; esac; [ "${#1}" -le 20 ]; }
 ts_job_id() { case ${1:-} in ''|*[!0-9]*) return 1;; esac; [ "${#1}" -le 15 ]; }
 ts_quote() {
-    # Versions, build IDs and lifecycle labels need no JSON escapes. Avoid
-    # repeatedly starting the compressed helper for these bounded alphabets.
+    # Generated messages, versions and labels hold no quote, backslash or
+    # control character, and every string decoded from JSON is valid UTF-8:
+    # they need no JSON escapes. Start the compressed helper only otherwise.
     case $1 in
-        *[!A-Za-z0-9._:/-]*) "$HELPER" quote "$1";;
+        *[\"\\]*|*[[:cntrl:]]*) "$HELPER" quote "$1";;
         *) printf '"%s"\n' "$1";;
     esac
 }
 ts_get() { "$HELPER" json-get "$1" "$2" 2>/dev/null; }
+# Reads many JSON fields with one helper start: "@FILE" selects a file and
+# NAME=FIELD stores a field in the lowercase variable NAME. A missing file or
+# field leaves NAME as it was, so callers set the fallback value first.
+ts_vars() {
+    local TS_VARS_OUT
+    TS_VARS_OUT=$("$HELPER" json-vars "$@" 2>/dev/null) || return 1
+    eval "$TS_VARS_OUT"
+}
 ts_bool() { [ "$1" = 1 ] && printf true || printf false; }
+# Prints the kernel parameter at PATH under /proc/sys, a whole number. A
+# parameter answers only a read from its start, so cat reads it whole: the
+# shell's read takes one byte at a time and would get the first character.
+ts_sysctl() {
+    local value
+    value=$(cat "$TSKS_PROC/sys/$1" 2>/dev/null) || return 1
+    case $value in ''|-|*[!0-9-]*|?*-*) return 1;; esac
+    printf '%s\n' "$value"
+}
 ts_bound() { "$HELPER" timeout "$@"; }
-ts_temp() { "$HELPER" temp "$1"; }
+# Creates a new empty file from a TEMPLATE ending in XXXXXX and prints its name.
+# The shell's noclobber opens a missing name with O_EXCL, so an existing
+# regular file or link is skipped instead of reused or followed. noclobber
+# still opens other existing files, and would wait on a FIFO for a reader, so
+# a name that exists is skipped before the open and the result must be a plain
+# file. Make them only in RUN, which no other program writes: elsewhere a FIFO
+# could still take a name's place between that check and the open.
+ts_temp() {
+    local base=${1%XXXXXX} index=0 name
+    [ "$base" != "$1" ] || return 1
+    while [ "$index" -lt 64 ]; do
+        name=$base$$.$index
+        if [ ! -e "$name" ] && [ ! -L "$name" ] && (set -C; : >"$name") 2>/dev/null &&
+                [ -f "$name" ] && [ ! -L "$name" ]; then
+            printf '%s\n' "$name"
+            return 0
+        fi
+        index=$((index + 1))
+    done
+    return 1
+}
 
 ts_ipt() {
     local binary=$1 wait help
@@ -102,11 +144,15 @@ ts_syslog() {
 ts_reply() {
     if [ -n "${ID:-}" ]; then
         ts_job_id "$ID" || return 1
-        # The software-center daemon embeds this body inside a JSON string.
-        # Escape with the helper, then remove only its outer quote delimiters.
+        # The software-center daemon embeds this body inside a JSON string. A
+        # body is one line of JSON, so escaping its quotes and backslashes is
+        # enough; anything else goes through the helper.
         local encoded
-        encoded=$(ts_quote "$1") || return 1
-        encoded=${encoded#\"}; encoded=${encoded%\"}
+        case $1 in
+            *[[:cntrl:]]*) encoded=$(ts_quote "$1") || return 1
+                encoded=${encoded#\"}; encoded=${encoded%\"};;
+            *) encoded=$(printf '%s' "$1" | sed 's/[\\"]/\\&/g') || return 1;;
+        esac
         curl --noproxy '*' -fsS --connect-timeout 2 --max-time 5 \
                 -X POST --data-binary "$encoded" "http://127.0.0.1:3030/_resp/$ID" >/dev/null 2>&1
     else
@@ -114,33 +160,81 @@ ts_reply() {
     fi
 }
 
+# A job's record and log are kept in RUN, which only this plugin writes, and
+# published whole to WEB, which other programs may write to: the page reads
+# the copies there. Nothing in WEB is opened, read or appended to, so a link,
+# hard link or FIFO put in a copy's place is never followed, published or
+# waited on. Temporary files are made in RUN as well.
 ts_job_begin() {
     ts_job_id "$1" || return 1
     TS_JOB=$1
     mkdir -p "$WEB" || return 1
-    # Only sanitized progress goes here. Keep at most 24 public jobs.
+    # Only sanitized progress goes here. Keep at most 24 jobs, this one
+    # included.
     local old
-    for old in $(ls -t "$WEB"/tailscale3_*.json 2>/dev/null | tail -n +25); do
+    for old in $(ls -t "$WEB"/tailscale3_*.json 2>/dev/null | tail -n +24); do
         case ${old##*/} in tailscale3_*.json) rm -f "$old" "${old%.json}.log";; esac
     done
-    local target="$WEB/tailscale3_$TS_JOB.log" tmp
-    ts_public_file "$target" && ts_public_file "$WEB/tailscale3_$TS_JOB.json" || return 1
-    tmp=$(ts_temp "$WEB/.tailscale3.XXXXXX") || return 1
-    chmod 644 "$tmp" && mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+    for old in $(ls -t "$RUN"/job-*.log 2>/dev/null | tail -n +24); do
+        case ${old##*/} in job-*.log) rm -f "$old" "$old.1" "${old%.log}.json";; esac
+    done
+    ts_public_file "$WEB/tailscale3_$TS_JOB.log" && ts_public_file "$WEB/tailscale3_$TS_JOB.json" || return 1
+    rm -f "$RUN/job-$TS_JOB.log.1"
+    : >"$RUN/job-$TS_JOB.log" && ts_job_publish || return 1
     ts_job_write running accepted '已接收操作请求'
 }
 
 ts_public_file() { [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }; }
 
+# Prints the families, as "ipv4", "ipv6" or "ipv4 ipv6", in which a program
+# other than tailscaled holds UDP PORT now, or an empty line. A socket is
+# tailscaled's when tailscaled has it open. Fails when that cannot be read.
+ts_udp_foreign() {
+    local port=$1 pid
+    pid=$(cat "$RUN/tailscaled.pid" 2>/dev/null) && ts_pid_matches "$pid" || return 1
+    [ -r "$TSKS_PROC/net/udp" ] && ls -l "$TSKS_PROC/$pid/fd" >"$RUN/daemon-fds" 2>/dev/null || return 1
+    set -- "$TSKS_PROC/net/udp"
+    [ ! -r "$TSKS_PROC/net/udp6" ] || set -- "$@" "$TSKS_PROC/net/udp6"
+    awk -v port="$(printf '%04X' "$port")" -v fds="$RUN/daemon-fds" '
+        BEGIN {
+            while ((getline line < fds) > 0)
+                if (match(line, /socket:\[[0-9]+\]$/)) own[substr(line, RSTART + 8, RLENGTH - 9)] = 1
+        }
+        FNR > 1 { n = split($2, a, ":"); if (a[n] == port && !($10 in own)) found[FILENAME ~ /6$/ ? "ipv6" : "ipv4"] = 1 }
+        END {
+            out = ""
+            if ("ipv4" in found) out = "ipv4"
+            if ("ipv6" in found) out = (out == "") ? "ipv6" : out " ipv6"
+            print out
+        }' "$@"
+}
+
+# Copies the job log to WEB. The helper's log command bounds what it adds.
+ts_job_publish() {
+    local target="$WEB/tailscale3_$TS_JOB.log" tmp
+    ts_public_file "$target" || return 1
+    tmp=$(ts_temp "$RUN/.job.XXXXXX") || return 1
+    { tail -c 32768 "$RUN/job-$TS_JOB.log" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$target"; } || { rm -f "$tmp"; return 1; }
+}
+
+# Adds standard input to the job log through the helper's credential
+# redaction, keeping at most LIMIT bytes, and publishes the log.
+ts_job_stream() {
+    "$HELPER" log "$RUN/job-$TS_JOB.log" "$1" || { ts_job_publish; return 1; }
+    ts_job_publish
+}
+
 ts_job_write() {
     [ -n "${TS_JOB:-}" ] || return 0
     case $1 in running|success|failed|rolled_back) ;; *) return 1;; esac
-    local target="$WEB/tailscale3_$TS_JOB.json" tmp
-    ts_public_file "$target" || return 1
-    tmp=$(ts_temp "$WEB/.tailscale3.XXXXXX") || return 1
+    local target="$WEB/tailscale3_$TS_JOB.json" record="$RUN/job-$TS_JOB.json" tmp
+    tmp=$(ts_temp "$RUN/.job.XXXXXX") || return 1
     printf '{"schema":1,"id":"%s","state":%s,"phase":%s,"message":%s,"updated_at":%s}\n' \
         "$TS_JOB" "$(ts_quote "$1")" "$(ts_quote "$2")" "$(ts_quote "$3")" "$(ts_now)" >"$tmp" || { rm -f "$tmp"; return 1; }
-    chmod 644 "$tmp" && mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+    # The job status reads the record in RUN, which changes even when the
+    # page's copy cannot be replaced.
+    { cp "$tmp" "$record.new" && mv -f "$record.new" "$record"; } || { rm -f "$tmp" "$record.new"; return 1; }
+    { ts_public_file "$target" && chmod 644 "$tmp" && mv -f "$tmp" "$target"; } || { rm -f "$tmp"; return 1; }
 }
 
 ts_job_log() {
@@ -156,13 +250,12 @@ ts_job_log() {
         fi
     fi
     if [ -n "${TS_JOB:-}" ]; then
-        target="$WEB/tailscale3_$TS_JOB.log"
-        ts_public_file "$target" || return 1
+        target="$RUN/job-$TS_JOB.log"
         local tmp
-        tmp=$(ts_temp "$WEB/.tailscale3.XXXXXX") || return 1
-        [ ! -f "$target" ] || tail -c 16384 "$target" >"$tmp"
-        printf '%s\n' "$line" >>"$tmp"
-        chmod 644 "$tmp" && mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+        tmp=$(ts_temp "$RUN/.job.XXXXXX") || return 1
+        { { [ ! -f "$target" ] || tail -c 16384 "$target"; printf '%s\n' "$line"; } >"$tmp" &&
+            mv -f "$tmp" "$target"; } || { rm -f "$tmp"; return 1; }
+        ts_job_publish
     fi
 }
 
@@ -176,30 +269,53 @@ ts_read_bool() {
 # below the Linux ephemeral range (32768-60999): no outgoing connection can
 # hold it when the service starts.
 TS_DEFAULT_PORT=22893
+# The peer relay's UDP port. Its default is 20 above the UDP port's, below the
+# ephemeral range as well.
+TS_DEFAULT_RELAY_PORT=22913
 ts_port_valid() {
     case ${1:-} in ''|*[!0-9]*|0*) return 1;; esac
     [ "${#1}" -le 5 ] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
 }
 # True when another program held the port in this address family, ipv4 or
 # ipv6, when the daemon last started. tailscaled binds each family separately.
+# FILE and PORT default to the UDP port's record, RUN/port-taken, and PORT.
 ts_port_taken() {
-    local port families
-    [ -f "$RUN/port-taken" ] || return 1
-    read -r port families <"$RUN/port-taken" || return 1
-    [ "$port" = "$PORT" ] || return 1
+    local file=${2:-$RUN/port-taken} want=${3:-$PORT} port families
+    [ -f "$file" ] || return 1
+    read -r port families <"$file" || return 1
+    [ "$port" = "$want" ] || return 1
     case " $families " in *" $1 "*) return 0;; esac
     return 1
 }
+# Prints the port saved under KEY, tailscale_port by default, or DEFAULT when
+# it is unset. Fails for an invalid value.
 ts_read_port() {
     local value
     # dbus get ends the value with one newline. The sentinel keeps any other
     # trailing whitespace, which makes the value invalid.
-    value=$(dbus get tailscale_port 2>/dev/null && printf '.') || value=.
+    value=$(dbus get "${1:-tailscale_port}" 2>/dev/null && printf '.') || value=.
     value=${value%.}; value=${value%"
 "}
-    [ -n "$value" ] || value=$TS_DEFAULT_PORT
+    [ -n "$value" ] || value=${2:-$TS_DEFAULT_PORT}
     ts_port_valid "$value" || return 1
     printf '%s' "$value"
+}
+# Reads the saved UDP port, relay switch and relay port into SAVED_PORT,
+# SAVED_RELAY and SAVED_RELAY_PORT. An invalid port reads as empty, an invalid
+# switch as off.
+ts_saved_ports() {
+    SAVED_PORT=$(ts_read_port 2>/dev/null) || SAVED_PORT=
+    SAVED_RELAY=$(ts_read_bool tailscale_relay_enable 0 2>/dev/null) || SAVED_RELAY=0
+    SAVED_RELAY_PORT=$(ts_read_port tailscale_relay_port "$TS_DEFAULT_RELAY_PORT" 2>/dev/null) || SAVED_RELAY_PORT=
+}
+# Names the address families of a udp-free answer: IPv4, IPv6 or both. Prints
+# nothing for a free port or an answer that is not known.
+ts_families() {
+    case $1 in
+        'busy ipv4') printf IPv4;;
+        'busy ipv6') printf IPv6;;
+        'busy ipv4 ipv6') printf 'IPv4 和 IPv6';;
+    esac
 }
 
 ts_routes_read() {
@@ -224,15 +340,38 @@ ts_config_read() {
     APP_CONNECTOR=$(ts_read_bool tailscale_app_connector 0) &&
     LAN_ROUTES=$(ts_read_bool tailscale_accept_routes_lan 1) &&
     APPC_PERIODIC=$(ts_read_bool tailscale_app_connector_periodic 0) &&
-    PORT=$(ts_read_port) || return 1
+    COMPAT=$(ts_read_bool tailscale_proxy_compat 1) &&
+    RELAY=$(ts_read_bool tailscale_relay_enable 0) &&
+    PORT=$(ts_read_port) &&
+    RELAY_PORT=$(ts_read_port tailscale_relay_port "$TS_DEFAULT_RELAY_PORT") || return 1
+    # The relay cannot share the UDP port. A relay that is off uses no port.
+    [ "$RELAY" = 0 ] || [ "$RELAY_PORT" != "$PORT" ] || return 1
     ts_routes_read || return 1
     # Validate even a disabled list: keep it available for later use, never
     # conceal a corrupt saved value by treating it as an empty list.
-    [ -z "$CUSTOM_ROUTES" ] || CUSTOM_ROUTES=$("$HELPER" routes "$CUSTOM_ROUTES" 2>/dev/null) || return 1
+    [ -n "$CUSTOM_ROUTES" ] || return 0
+    # The last list the helper accepted is kept in RUN with its result, so an
+    # unchanged list needs no helper start. An accepted list holds no
+    # whitespace, which makes each of the two one line.
+    # Each line must end with its newline: a cache cut short is no match.
+    local valid_routes= valid_raw=
+    if { IFS= read -r valid_routes && IFS= read -r valid_raw; } 2>/dev/null <"$RUN/routes-valid" &&
+            [ -n "$valid_routes" ] && [ "$valid_raw" = "$CUSTOM_ROUTES" ]; then
+        CUSTOM_ROUTES=$valid_routes
+        return 0
+    fi
+    valid_raw=$CUSTOM_ROUTES
+    CUSTOM_ROUTES=$("$HELPER" routes "$CUSTOM_ROUTES" 2>/dev/null) || return 1
+    # Replaced whole, so a reader never sees part of a new cache. The status
+    # poll takes no lock: each writer fills a file of its own.
+    local cache
+    cache=$(ts_temp "$RUN/.routes-valid.XXXXXX" 2>/dev/null) || return 0
+    { printf '%s\n%s\n' "$CUSTOM_ROUTES" "$valid_raw" >"$cache" &&
+        mv -f "$cache" "$RUN/routes-valid"; } 2>/dev/null || rm -f "$cache"
 }
 
 ts_bits_valid() {
-    case ${#1} in 7|9|10|12) ;; *) return 1;; esac
+    case ${#1} in 7|9|10|12|14) ;; *) return 1;; esac
     case $1 in *[!01]*) return 1;; esac
 }
 
@@ -257,28 +396,42 @@ ts_config_keys() {
     printf '%s\n' tailscale_enable tailscale_ipv4_enable tailscale_ipv6_enable \
         tailscale_advertise_routes tailscale_accept_routes tailscale_exit_node tailscale_watchdog_enable \
         tailscale_accept_dns tailscale_custom_routes_enable tailscale_app_connector \
-        tailscale_accept_routes_lan tailscale_app_connector_periodic
+        tailscale_accept_routes_lan tailscale_app_connector_periodic tailscale_proxy_compat \
+        tailscale_relay_enable
 }
 
+# Keeps KEY's saved value in FILE as it is, even an invalid one: restoring is
+# exact.
+ts_config_keep() {
+    local value
+    value=$(dbus get "$1" 2>/dev/null && printf '.') || return 1
+    value=${value%.}; value=${value%"
+"}
+    printf '%s' "$value" >"$2"
+}
+
+# Backs up the switches BITS covers and the route list; HAS_PORT=1 and
+# HAS_RELAY_PORT=1 add the UDP port and the relay port.
 ts_config_snapshot() {
     local key value count=0 bits=${1:-000000000000}
     [ "$TS_LOCKED" = 1 ] || return 1
     : >"$RUN/config.previous"
-    rm -f "$RUN/config.routes.previous" "$RUN/config.routes.invalid" "$RUN/config.port.previous"
+    rm -f "$RUN/config.routes.previous" "$RUN/config.routes.invalid" "$RUN/config.port.previous" "$RUN/config.relay-port.previous" \
+        "$RUN"/config.value.*.previous
     for key in $(ts_config_keys); do
         count=$((count + 1))
         [ "$count" -le "${#bits}" ] || break
         value=$(dbus get "$key" 2>/dev/null) || return 1
-        case $value in ''|0|1) ;; *) return 1;; esac
-        printf '%s=%s\n' "$key" "$value" >>"$RUN/config.previous" || return 1
+        case $value in
+            ''|0|1) printf '%s=%s\n' "$key" "$value" >>"$RUN/config.previous" || return 1;;
+            # A corrupt value is kept as it is, apart, and marked "*": a valid
+            # submission can repair it, and a failed one restores it exactly.
+            *) ts_config_keep "$key" "$RUN/config.value.$key.previous" &&
+                printf '%s=*\n' "$key" >>"$RUN/config.previous" || return 1;;
+        esac
     done
-    # The port is kept as saved, even an invalid value: restoring is exact.
-    if [ "${2:-0}" = 1 ]; then
-        value=$(dbus get tailscale_port 2>/dev/null && printf '.') || return 1
-        value=${value%.}; value=${value%"
-"}
-        printf '%s' "$value" >"$RUN/config.port.previous" || return 1
-    fi
+    [ "${2:-0}" = 0 ] || ts_config_keep tailscale_port "$RUN/config.port.previous" || return 1
+    [ "${3:-0}" = 0 ] || ts_config_keep tailscale_relay_port "$RUN/config.relay-port.previous" || return 1
     [ "${#bits}" != 7 ] || return 0
     ts_routes_read || return 1
     printf '%s' "$CUSTOM_ROUTES" >"$RUN/config.routes.previous" || return 1
@@ -306,7 +459,7 @@ ts_config_bits_apply() {
 }
 
 ts_config_restore() {
-    local key value routes normalized failed=0 invalid_routes=0
+    local key value routes normalized failed=0 invalid_routes=0 item
     [ "$TS_LOCKED" = 1 ] && [ -f "$RUN/config.previous" ] || return 1
     if [ -f "$RUN/config.routes.previous" ]; then
         routes=$(cat "$RUN/config.routes.previous" && printf '.') || return 1
@@ -317,16 +470,21 @@ ts_config_restore() {
         else return 1; fi
     fi
     while IFS='=' read -r key value; do
-        case $key in tailscale_enable|tailscale_ipv4_enable|tailscale_ipv6_enable|tailscale_advertise_routes|tailscale_accept_routes|tailscale_exit_node|tailscale_watchdog_enable|tailscale_accept_dns|tailscale_custom_routes_enable|tailscale_app_connector|tailscale_accept_routes_lan|tailscale_app_connector_periodic) ;; *) return 1;; esac
+        case $key in tailscale_enable|tailscale_ipv4_enable|tailscale_ipv6_enable|tailscale_advertise_routes|tailscale_accept_routes|tailscale_exit_node|tailscale_watchdog_enable|tailscale_accept_dns|tailscale_custom_routes_enable|tailscale_app_connector|tailscale_accept_routes_lan|tailscale_app_connector_periodic|tailscale_proxy_compat|tailscale_relay_enable) ;; *) return 1;; esac
         case $value in 0|1) dbus set "$key=$value" >/dev/null 2>&1 || failed=1;;
-            '') dbus remove "$key" >/dev/null 2>&1 || failed=1;; *) return 1;; esac
+            '') dbus remove "$key" >/dev/null 2>&1 || failed=1;;
+            '*') value=$(cat "$RUN/config.value.$key.previous" && printf '.') || return 1
+                value=${value%.}
+                dbus set "$key=$value" >/dev/null 2>&1 || failed=1;;
+            *) return 1;; esac
     done <"$RUN/config.previous"
-    if [ -f "$RUN/config.port.previous" ]; then
-        value=$(cat "$RUN/config.port.previous" && printf '.') || return 1
+    for item in port:tailscale_port relay-port:tailscale_relay_port; do
+        [ -f "$RUN/config.${item%%:*}.previous" ] || continue
+        value=$(cat "$RUN/config.${item%%:*}.previous" && printf '.') || return 1
         value=${value%.}
-        if [ -n "$value" ]; then dbus set "tailscale_port=$value" >/dev/null 2>&1 || failed=1
-        else dbus remove tailscale_port >/dev/null 2>&1 || failed=1; fi
-    fi
+        if [ -n "$value" ]; then dbus set "${item#*:}=$value" >/dev/null 2>&1 || failed=1
+        else dbus remove "${item#*:}" >/dev/null 2>&1 || failed=1; fi
+    done
     if [ -f "$RUN/config.routes.previous" ]; then
         if [ -n "$routes" ]; then dbus set "tailscale_custom_routes=$routes" >/dev/null 2>&1 || failed=1
         else dbus remove tailscale_custom_routes >/dev/null 2>&1 || failed=1; fi
@@ -359,14 +517,21 @@ ts_lan() {
     }') && [ -n "$LAN_CIDR" ]
 }
 
-ts_status_file() {
-    local target=$1
-    if ! "$HELPER" status "$SOCKET" >"$target.tmp" 2>/dev/null; then
-        rm -f "$target.tmp"
-        return 1
-    fi
-    mv -f "$target.tmp" "$target"
+# Writes a LocalAPI sample to FILE. With a second argument "ok", succeeds only
+# when the sample reports ok.
+# Samples LocalAPI into FILE and, in the same helper start, assigns the fields
+# named after it as ts_vars does:
+#   ts_status_vars FILE [ok] [NAME=FIELD...] [@OTHER NAME=FIELD...]
+# With ok, a sample that is not ok fails and leaves FILE as it was. The
+# locals are uppercase, so no assignment the helper prints can reach them.
+ts_status_vars() {
+    local TS_VARS_OUT TS_VARS_FILE=$1 TS_VARS_OK=
+    shift
+    if [ "${1-}" = ok ]; then TS_VARS_OK=--require-ok; shift; fi
+    TS_VARS_OUT=$("$HELPER" status "$SOCKET" $TS_VARS_OK --vars "$TS_VARS_FILE" "$@" 2>/dev/null) || return 1
+    eval "$TS_VARS_OUT"
 }
+ts_status_file() { ts_status_vars "$1" ${2:+ok}; }
 
 ts_cli() { ts_bound 15 "$DATA/current/tailscale" --socket="$SOCKET" "$@"; }
 
@@ -457,6 +622,178 @@ ts_chain() {
     fi
 }
 
+# The plugin's chains, as TABLE:PARENT:CHAIN.
+TS_CHAINS='filter:INPUT:TSKS_INPUT filter:OUTPUT:TSKS_OUTPUT filter:FORWARD:TSKS_FORWARD nat:POSTROUTING:TSKS_POSTROUTING nat:PREROUTING:TSKS_PREROUTING'
+
+# Native batches. iptables-save lists every table of a family with one process,
+# and iptables-restore --noflush changes several chains in one transaction per
+# table, leaving all other chains as they are. A plan file holds the rules one
+# apply wants, in order:
+#   chain TABLE PARENT CHAIN first|last   CHAIN, emptied, with its jump in PARENT
+#   rule TABLE -A CHAIN ARGS...           a rule appended to CHAIN
+# A "first" jump is inserted at the top unless PARENT already has one; a
+# "last" jump replaces every existing one at the end. ts_plan_apply runs a plan
+# with one iptables-restore when the tables were listed, and otherwise, or when
+# that fails, with ts_chain and ts_ipt one command at a time.
+
+# Lists the filter and nat tables of BINARY into RUN/save-BINARY, both with
+# one bounded helper start. iptables-save stops at the first rule whose target
+# it has no library for: only these two tables are listed, so another
+# program's rule in mangle or raw cannot hide them, and an unfinished listing
+# is never used, not even in part. IPv6 NAT is left out only when the kernel
+# has no such table; IPv4 needs both. Every table listed must end with its
+# COMMIT before the next one starts, and no rule may stand outside a table.
+ts_save() {
+    local binary=$1 names=$TSKS_PROC/net/ip6_tables_names nat=1
+    [ "$binary" != ip6tables ] || grep -qx nat "$names" 2>/dev/null || nat=0
+    rm -f "$RUN/save-$binary"
+    if ts_bound 5 sh -c '"$1" -t filter || exit; "$1" -t nat || { [ "$2" = ip6tables ] && ! grep -qx nat "$3"; }' \
+            sh "${binary}-save" "$binary" "$names" >"$RUN/save-$binary.new" 2>/dev/null &&
+            awk -v nat="$nat" '
+                /^\*/ { if (open || seen[substr($0, 2)]++) bad = 1; open = 1; next }
+                /^COMMIT$/ { if (!open) bad = 1; open = 0; next }
+                /^[:-]/ { if (!open) bad = 1 }
+                END { exit bad || open || !seen["filter"] || (nat && !seen["nat"]) }' "$RUN/save-$binary.new" &&
+            mv -f "$RUN/save-$binary.new" "$RUN/save-$binary"; then
+        return 0
+    fi
+    rm -f "$RUN/save-$binary.new"
+    return 1
+}
+# Lists TABLE of BINARY alone into RUN/save-BINARY-TABLE, complete or not at
+# all, for a check that needs no other table: a rule another program put in
+# a table it does not need cannot hide it.
+ts_save_table() {
+    local file="$RUN/save-$1-$2"
+    rm -f "$file"
+    if ts_bound 5 "$1-save" -t "$2" >"$file.new" 2>/dev/null &&
+            awk -v table="$2" '
+                /^\*/ { if (open || substr($0, 2) != table || seen++) bad = 1; open = 1; next }
+                /^COMMIT$/ { if (!open) bad = 1; open = 0; next }
+                /^[:-]/ { if (!open) bad = 1 }
+                END { exit bad || open || !seen }' "$file.new" &&
+            mv -f "$file.new" "$file"; then
+        return 0
+    fi
+    rm -f "$file.new"
+    return 1
+}
+# True when a listing FILE holds TABLE.
+ts_saved_table() { grep -qx "\*$2" "$1"; }
+# Prints the rules of TABLE in a listing FILE, as "-A CHAIN ..." lines.
+ts_saved_rules() {
+    awk -v table="$2" '/^\*/ {inside = (substr($0, 2) == table); next} /^COMMIT$/ {inside = 0} inside && /^-A / {print}' "$1"
+}
+# Prints the chains declared for TABLE in a listing FILE.
+ts_saved_chains() {
+    awk -v table="$2" '/^\*/ {inside = (substr($0, 2) == table); next} /^COMMIT$/ {inside = 0} inside && /^:/ {print substr($1, 2)}' "$1"
+}
+# Prints deletions of the rules historical versions tagged in TABLE of a
+# listing FILE. Like ts_legacy_cleanup, it skips quoted or complex rules.
+ts_saved_legacy() {
+    ts_saved_rules "$1" "$2" | awk '
+        /--comment ("tailscale_rule"|tailscale_rule)( |$)/ && /-j (ACCEPT|DROP|MASQUERADE|DNAT)( |$)/ {
+            gsub(/"tailscale_rule"/, "tailscale_rule"); sub(/^-A /, "-D ")
+            if ($0 !~ /[^A-Za-z0-9_.,:\/!@%+= -]/) print
+        }'
+}
+
+# Prints yes or no: whether BINARY-restore takes the xtables wait option. Read
+# once per boot from the options it lists, never probed by changing a rule.
+# iptables-restore 1.4 ends its help with status 1, so only the text counts.
+ts_restore_wait() {
+    local cache="$RUN/restore-wait-$1" value= help
+    [ ! -f "$cache" ] || read -r value 2>/dev/null <"$cache" || :
+    case $value in yes|no) printf '%s\n' "$value"; return 0;; esac
+    help=$(ts_bound 3 "${1}-restore" --help 2>&1)
+    case $help in *--noflush*) ;; *) return 1;; esac
+    value=no
+    if printf '%s\n' "$help" | grep -Eq -- '(^|[^[:alnum:]-])(-w|--wait)([^[:alnum:]-]|$)'; then value=yes; fi
+    printf '%s\n' "$value" >"$cache" 2>/dev/null || :
+    printf '%s\n' "$value"
+}
+# Applies the restore input FILE for BINARY, bounded like every rule command.
+ts_restore() {
+    local wait
+    wait=$(ts_restore_wait "$1") || return 1
+    if [ "$wait" = yes ]; then ts_bound 5 "${1}-restore" -w --noflush <"$2" >/dev/null 2>&1
+    else ts_bound 5 "${1}-restore" --noflush <"$2" >/dev/null 2>&1; fi
+}
+
+# Applies PLAN for BINARY to the TABLES in the space-separated list. LEGACY=1
+# also deletes the rules historical versions tagged, in every table.
+ts_plan_apply() {
+    if [ -f "$RUN/save-$1" ] && ts_plan_restore "$@"; then return 0; fi
+    ts_plan_commands "$@"
+}
+ts_plan_restore() {
+    local binary=$1 plan=$2 tables=$3 legacy=$4 table wanted kind name parent chain where rest count
+    local save="$RUN/save-$1" input="$RUN/restore-$1" saved="$RUN/saved-$1"
+    : >"$input" || return 1
+    for table in filter nat; do
+        case " $tables " in *" $table "*) wanted=1;; *) wanted=0;; esac
+        # A table the listing lacks is changed by the commands, which read it live.
+        [ "$wanted" = 0 ] || ts_saved_table "$save" "$table" || return 1
+        : >"$saved.legacy" || return 1
+        [ "$legacy" = 0 ] || ts_saved_legacy "$save" "$table" >"$saved.legacy" || return 1
+        [ "$wanted" = 1 ] || [ -s "$saved.legacy" ] || continue
+        ts_saved_rules "$save" "$table" >"$saved" || return 1
+        {
+            printf '*%s\n' "$table"
+            if [ "$wanted" = 1 ]; then
+                while read -r kind name parent chain where; do
+                    [ "$kind:$name" != "chain:$table" ] || printf ':%s - [0:0]\n' "$chain"
+                done <"$plan"
+                # The jumps go first. A listed "first" jump is only checked,
+                # where it stands: if it vanished since the listing, as in a
+                # firmware rebuild, the commit fails and the commands, which
+                # read the table live, take over. It is never moved, so rules
+                # another program added or removed above it meanwhile keep
+                # their order with it.
+                while read -r kind name parent chain where; do
+                    [ "$kind:$name" = "chain:$table" ] || continue
+                    if [ "$where" = last ]; then
+                        count=$(grep -c -x -F -e "-A $parent -j $chain" "$saved")
+                        while [ "$count" -gt 0 ]; do
+                            printf '%s\n' "-D $parent -j $chain"
+                            count=$((count - 1))
+                        done
+                        printf '%s\n' "-A $parent -j $chain"
+                    elif grep -q -x -F -e "-A $parent -j $chain" "$saved"; then
+                        printf '%s\n' "-C $parent -j $chain"
+                    else
+                        printf '%s\n' "-I $parent 1 -j $chain"
+                    fi
+                done <"$plan"
+            fi
+            cat "$saved.legacy"
+            if [ "$wanted" = 1 ]; then
+                while read -r kind name rest; do
+                    [ "$kind:$name" != "rule:$table" ] || printf '%s\n' "$rest"
+                done <"$plan"
+            fi
+            printf 'COMMIT\n'
+        } >>"$input" || return 1
+    done
+    rm -f "$saved" "$saved.legacy"
+    [ -s "$input" ] || return 0
+    ts_restore "$binary" "$input"
+}
+ts_plan_commands() {
+    local binary=$1 plan=$2 tables=$3 legacy=$4 kind table rest
+    [ "$legacy" = 0 ] || ts_legacy_cleanup "$binary"
+    while read -r kind table rest; do
+        case " $tables " in *" $table "*) ;; *) continue;; esac
+        set -f
+        set -- $rest
+        set +f
+        case $kind in
+            chain) ts_chain "$binary" "$table" "$1" "$2" </dev/null || return 1;;
+            rule) ts_ipt "$binary" -t "$table" "$@" </dev/null || return 1;;
+        esac
+    done <"$plan"
+}
+
 # IPv6 has no LAN subnet setting to read. Use the global addresses the LAN
 # interface has now; ip6tables masks each one to its prefix. Call after ts_lan.
 # Sets LAN6 to a bounded, newline-separated list of address/length entries.
@@ -483,17 +820,17 @@ ts_lan6() {
 # so the next minute task applies the rules again. LAN6_RETRY=1 when the
 # rules failed for a reason that may pass.
 ts_lan6_nat() {
-    local prefix
+    local prefix plan="$RUN/plan-nat6"
     LAN6_NAT=0; LAN6_RETRY=0
     ts_lan6 || { LAN6=unknown; return 0; }
     which ip6tables >/dev/null 2>&1 || return 0
-    if ts_chain ip6tables nat POSTROUTING TSKS_POSTROUTING 2>/dev/null; then
-        LAN6_NAT=1
+    {
+        printf 'chain nat POSTROUTING TSKS_POSTROUTING last\n'
         for prefix in $LAN6; do
-            ts_ipt ip6tables -t nat -A TSKS_POSTROUTING -s "$prefix" -o tailscale0 -j MASQUERADE || { LAN6_NAT=0; break; }
+            printf 'rule nat -A TSKS_POSTROUTING -s %s -o tailscale0 -j MASQUERADE\n' "$prefix"
         done
-        [ "$LAN6_NAT" = 0 ] || return 0
-    fi
+    } >"$plan" || return 0
+    if ts_plan_apply ip6tables "$plan" nat 0 2>/dev/null; then LAN6_NAT=1; return 0; fi
     # A kernel without IPv6 NAT has no such table, which ip6tables reports
     # with status 3; ts_lan_rules then keeps LAN IPv6 traffic out of the
     # tunnel. Any other failure, such as a busy firewall, is tried again.
@@ -693,7 +1030,7 @@ ts_lan6_changed() {
 ts_firewall_apply() {
     ts_config_read || return 1
     [ "$ENABLE" = 1 ] || { ts_firewall_remove; return; }
-    local binary allowed family tailip index retry=0 status_source=${1:-}
+    local binary allowed family tables retry=0 lan=0 tailip= index addr status_source=${1:-} plan
     # Consume only events that precede this refresh. A concurrent NAT event
     # leaves a new marker for the next minute task while fd9 is held here.
     # Replaying a deferred event renews the rule repairs like handling one.
@@ -701,35 +1038,76 @@ ts_firewall_apply() {
     rm -f "$RUN/nat-pending"
     # Only a fully successful apply may establish the address cache. A failed
     # refresh must be retried by maintenance even when addresses stay the same.
-    rm -f "$RUN/firewall-status.json" "$RUN/firewall-lan6" "$RUN/firewall-nat6" "$RUN/firewall-rules" "$RUN/firewall-retry"
-    for binary in iptables ip6tables; do
-        if ! which "$binary" >/dev/null 2>&1; then
-            [ "$binary" = ip6tables ] && continue
-            return 1
+    rm -f "$RUN/firewall-status.json" "$RUN/firewall-lan6" "$RUN/firewall-nat6" "$RUN/firewall-rules" "$RUN/firewall-retry" "$RUN/firewall-next.json"
+    which iptables >/dev/null 2>&1 || return 1
+    ! ts_lan || lan=1
+    if [ "$lan" = 1 ]; then
+        # The sample whose first IPv4 address the DNAT rule points at. Without
+        # one the rule waits, and no address is recorded as applied.
+        unset ip0 ip1 ip2 ip3 ip4 ip5 ip6 ip7
+        if [ -n "$status_source" ]; then
+            cp "$status_source" "$RUN/firewall-next.json" || return 1
+            ts_vars @"$RUN/firewall-next.json" ip0=ips.0 ip1=ips.1 ip2=ips.2 ip3=ips.3 \
+                ip4=ips.4 ip5=ips.5 ip6=ips.6 ip7=ips.7 || :
+        else
+            ts_status_vars "$RUN/firewall-next.json" ip0=ips.0 ip1=ips.1 ip2=ips.2 ip3=ips.3 \
+                ip4=ips.4 ip5=ips.5 ip6=ips.6 ip7=ips.7 || :
         fi
-        ts_legacy_cleanup "$binary"
-        ts_chain "$binary" filter INPUT TSKS_INPUT &&
-        ts_chain "$binary" filter OUTPUT TSKS_OUTPUT &&
-        ts_chain "$binary" filter FORWARD TSKS_FORWARD || return 1
+        index=0
+        while [ "$index" -lt 8 ]; do
+            eval "[ -n \"\${ip$index+set}\" ]" || break
+            eval "addr=\$ip$index"
+            if ts_ipv4 "$addr"; then tailip=$addr; break; fi
+            index=$((index + 1))
+        done
+    fi
+    for binary in iptables ip6tables; do
+        which "$binary" >/dev/null 2>&1 || continue
         allowed=$IPV4; family=ipv4
         [ "$binary" != ip6tables ] || { allowed=$IPV6; family=ipv6; }
-        # A port another program held in this family when the daemon started
-        # is not filtered: tailscaled is not on it there, the other program is.
-        if [ "$allowed" = 0 ] && ! ts_port_taken "$family"; then
-            ts_ipt "$binary" -A TSKS_INPUT -p udp --dport "$PORT" -j DROP &&
-            ts_ipt "$binary" -A TSKS_OUTPUT -p udp --sport "$PORT" -j DROP || return 1
-        fi
-        if ts_lan; then
-            ts_ipt "$binary" -A TSKS_FORWARD -i tailscale0 -o "$LAN_IF" -j ACCEPT &&
-            ts_ipt "$binary" -A TSKS_FORWARD -i "$LAN_IF" -o tailscale0 -j ACCEPT || return 1
-        fi
+        plan="$RUN/plan-$binary"
+        {
+            printf '%s\n' 'chain filter INPUT TSKS_INPUT first' 'chain filter OUTPUT TSKS_OUTPUT first' \
+                'chain filter FORWARD TSKS_FORWARD first'
+            # A port another program held in this family when the daemon started
+            # is not filtered: tailscaled is not on it there, the other program is.
+            if [ "$allowed" = 0 ] && ! ts_port_taken "$family"; then
+                printf 'rule filter -A TSKS_INPUT -p udp --dport %s -j DROP\n' "$PORT"
+                printf 'rule filter -A TSKS_OUTPUT -p udp --sport %s -j DROP\n' "$PORT"
+            fi
+            # tailscaled opens its UDP port itself, but not the relay port. The
+            # relay follows the direct protocols: open in the families they
+            # allow, closed both ways in the others.
+            if [ -f "$RUN/relay-on" ] && [ ! -f "$RUN/relay-closed" ] &&
+                ! ts_port_taken "$family" "$RUN/relay-port-taken" "$RELAY_PORT" &&
+                ! ts_port_taken "$family" "$RUN/relay-foreign" "$RELAY_PORT"; then
+                if [ "$allowed" = 1 ]; then
+                    printf 'rule filter -A TSKS_INPUT -p udp --dport %s -j ACCEPT\n' "$RELAY_PORT"
+                else
+                    printf 'rule filter -A TSKS_INPUT -p udp --dport %s -j DROP\n' "$RELAY_PORT"
+                    printf 'rule filter -A TSKS_OUTPUT -p udp --sport %s -j DROP\n' "$RELAY_PORT"
+                fi
+            fi
+            if [ "$lan" = 1 ]; then
+                printf 'rule filter -A TSKS_FORWARD -i tailscale0 -o %s -j ACCEPT\n' "$LAN_IF"
+                printf 'rule filter -A TSKS_FORWARD -i %s -o tailscale0 -j ACCEPT\n' "$LAN_IF"
+            fi
+            # Tailscale's netfilter remains enabled. This additional NAT is
+            # specifically for LAN clients reaching remote tailnet/subnet
+            # destinations; it goes after Fullcone and other POSTROUTING hooks.
+            if [ "$lan" = 1 ] && [ "$binary" = iptables ]; then
+                printf '%s\n' 'chain nat POSTROUTING TSKS_POSTROUTING last' 'chain nat PREROUTING TSKS_PREROUTING first'
+                printf 'rule nat -A TSKS_POSTROUTING -s %s -o tailscale0 -j MASQUERADE\n' "$LAN_CIDR"
+                [ -z "$tailip" ] ||
+                    printf 'rule nat -A TSKS_PREROUTING -i tailscale0 -d %s/32 -j DNAT --to-destination %s\n' "$tailip" "$LAN_IP"
+            fi
+        } >"$plan" || return 1
+        tables=filter
+        [ "$lan:$binary" != 1:iptables ] || tables='filter nat'
+        ts_save "$binary" || :
+        ts_plan_apply "$binary" "$plan" "$tables" 1 || return 1
     done
-    # Tailscale's netfilter remains enabled. This additional NAT is specifically
-    # for LAN clients reaching remote tailnet/subnet destinations.
-    if ts_lan; then
-        ts_chain iptables nat POSTROUTING TSKS_POSTROUTING &&
-        ts_chain iptables nat PREROUTING TSKS_PREROUTING || return 1
-        ts_ipt iptables -t nat -A TSKS_POSTROUTING -s "$LAN_CIDR" -o tailscale0 -j MASQUERADE || return 1
+    if [ "$lan" = 1 ]; then
         # A failure that may pass is tried again by the minute task. The
         # first attempt logs it; the retries do not repeat it.
         ts_lan6_nat
@@ -748,23 +1126,7 @@ ts_firewall_apply() {
         fi
         [ "$retry" = 0 ] || printf '%s\n' "${TS_FIREWALL_RETRIES:-0}" >"$RUN/firewall-retry" || return 1
         printf '%s\n' "$LAN6" >"$RUN/firewall-lan6" || return 1
-        if [ -n "$status_source" ]; then
-            cp "$status_source" "$RUN/firewall-next.json" || return 1
-        else
-            ts_status_file "$RUN/firewall-next.json" || return 0
-        fi
-        if [ -f "$RUN/firewall-next.json" ]; then
-            index=0
-            while [ "$index" -lt 8 ]; do
-                tailip=$(ts_get "$RUN/firewall-next.json" "ips.$index") || break
-                if ts_ipv4 "$tailip"; then
-                    ts_ipt iptables -t nat -A TSKS_PREROUTING -i tailscale0 -d "$tailip/32" -j DNAT --to-destination "$LAN_IP" || return 1
-                    break
-                fi
-                index=$((index + 1))
-            done
-            mv -f "$RUN/firewall-next.json" "$RUN/firewall-status.json" || return 1
-        fi
+        [ ! -f "$RUN/firewall-next.json" ] || mv -f "$RUN/firewall-next.json" "$RUN/firewall-status.json" || return 1
     else
         # Without the LAN interface no rule can tell LAN traffic apart.
         ts_lan_rules_clear || :
@@ -772,21 +1134,54 @@ ts_firewall_apply() {
 }
 
 ts_firewall_remove() {
-    local binary item table parent chain removed
+    local binary
     rm -f "$RUN/firewall-nat6" "$RUN/firewall-rules" "$RUN/firewall-retry"
     ts_lan_rules_clear || :
     for binary in iptables ip6tables; do
         which "$binary" >/dev/null 2>&1 || continue
-        ts_legacy_cleanup "$binary"
-        for item in filter:INPUT:TSKS_INPUT filter:OUTPUT:TSKS_OUTPUT filter:FORWARD:TSKS_FORWARD nat:POSTROUTING:TSKS_POSTROUTING nat:PREROUTING:TSKS_PREROUTING; do
-            table=${item%%:*}; item=${item#*:}; parent=${item%%:*}; chain=${item#*:}
-            removed=0
-            while [ "$removed" -lt 16 ] && ts_ipt "$binary" -t "$table" -D "$parent" -j "$chain" 2>/dev/null; do
-                removed=$((removed + 1))
-            done
-            ts_ipt "$binary" -t "$table" -F "$chain" 2>/dev/null || :
-            ts_ipt "$binary" -t "$table" -X "$chain" 2>/dev/null || :
+        if ts_save "$binary" && ts_remove_restore "$binary"; then continue; fi
+        ts_remove_commands "$binary"
+    done
+}
+# Deletes the plugin's jumps and chains of BINARY in one iptables-restore,
+# planned from the listing ts_save made.
+ts_remove_restore() {
+    local binary=$1 save="$RUN/save-$1" input="$RUN/restore-$1" saved="$RUN/saved-$1" table item parent chain count
+    : >"$input" || return 1
+    for table in filter nat; do
+        ts_saved_rules "$save" "$table" >"$saved" &&
+            ts_saved_chains "$save" "$table" >"$saved.chains" &&
+            ts_saved_legacy "$save" "$table" >"$saved.lines" || return 1
+        for item in $TS_CHAINS; do
+            [ "${item%%:*}" = "$table" ] || continue
+            item=${item#*:}; parent=${item%%:*}; chain=${item#*:}
+            grep -q -x -F -e "$chain" "$saved.chains" || continue
+            count=$(grep -c -x -F -e "-A $parent -j $chain" "$saved")
+            while [ "$count" -gt 0 ]; do
+                printf '%s\n' "-D $parent -j $chain"
+                count=$((count - 1))
+            done >>"$saved.lines"
+            printf '%s\n' "-F $chain" "-X $chain" >>"$saved.lines"
         done
+        [ -s "$saved.lines" ] || continue
+        { printf '*%s\n' "$table"; cat "$saved.lines"; printf 'COMMIT\n'; } >>"$input" || return 1
+    done
+    rm -f "$saved" "$saved.chains" "$saved.lines"
+    [ -s "$input" ] || return 0
+    ts_restore "$binary" "$input"
+}
+# Best effort, one command at a time, for tables that could not be listed.
+ts_remove_commands() {
+    local binary=$1 item table parent chain removed
+    ts_legacy_cleanup "$binary"
+    for item in $TS_CHAINS; do
+        table=${item%%:*}; item=${item#*:}; parent=${item%%:*}; chain=${item#*:}
+        removed=0
+        while [ "$removed" -lt 16 ] && ts_ipt "$binary" -t "$table" -D "$parent" -j "$chain" 2>/dev/null; do
+            removed=$((removed + 1))
+        done
+        ts_ipt "$binary" -t "$table" -F "$chain" 2>/dev/null || :
+        ts_ipt "$binary" -t "$table" -X "$chain" 2>/dev/null || :
     done
 }
 
@@ -795,10 +1190,9 @@ ts_firewall_remove() {
 # IPv4 rules instead of trusting event order; the firmware rebuilds IPv6 filter
 # rules in the same pass. A failed listing means unknown, never missing.
 ts_hooks_read() {
-    # Written to files: a command substitution would discard the cached result
-    # of the wait-option probe and repeat it for every listing.
-    ts_ipt iptables -t filter -S >"$RUN/rules-filter" 2>/dev/null &&
-        ts_ipt iptables -t nat -S >"$RUN/rules-nat" 2>/dev/null
+    ts_save iptables || return 1
+    ts_saved_rules "$RUN/save-iptables" filter >"$RUN/rules-filter" &&
+        ts_saved_rules "$RUN/save-iptables" nat >"$RUN/rules-nat"
 }
 ts_hook() { grep -Eq -e "^-A $2 -j $3[[:space:]]*\$" "$RUN/rules-$1"; }
 
@@ -811,16 +1205,18 @@ ts_plugin_hooks_present() {
     # The firmware rebuilds no IPv6 NAT table, but another program may replace
     # it alone. Check the hook only where masquerading was set up.
     [ -f "$RUN/firewall-nat6" ] || return 0
-    ts_ipt ip6tables -t nat -S POSTROUTING >"$RUN/rules-nat6" 2>/dev/null || return 0
+    ts_save_table ip6tables nat || return 0
+    ts_saved_rules "$RUN/save-ip6tables-nat" nat >"$RUN/rules-nat6" || return 0
     ts_hook nat6 POSTROUTING TSKS_POSTROUTING
 }
 
 # tailscaled installs its ts-* chains when it first configures routing and never
 # re-adds them. Once the firmware clears them, inbound and forwarded tailnet
 # traffic is dropped while the control connection still reports healthy.
-# Call after ts_hooks_read. True only when the running daemon lost its rules.
+# Call after ts_watch_sample and ts_hooks_read. True only when the running
+# daemon lost its rules.
 ts_netfilter_lost() {
-    [ "$(ts_get "$1" ok)" = true ] && [ "$(ts_get "$1" backend_state)" = Running ] || return 1
+    [ "$ws_ok" = true ] && [ "$ws_state" = Running ] || return 1
     if ts_hook filter INPUT ts-input && ts_hook filter FORWARD ts-forward &&
             ts_hook nat POSTROUTING ts-postrouting; then
         rm -f "$RUN/netfilter-repairs"
@@ -857,14 +1253,11 @@ ts_netfilter_repair() {
 }
 
 ts_waiting_for_control() {
-    local file=$1 codes
-    [ "$(ts_get "$file" ok)" = true ] &&
-        [ "$(ts_get "$file" backend_state)" = NoState ] &&
-        [ "$(ts_get "$file" have_node_key)" = true ] &&
-        [ "$(ts_get "$file" want_running)" = true ] &&
-        [ "$(ts_get "$file" logged_out)" = false ] &&
-        [ "$(ts_get "$file" health_available)" = true ] || return 1
-    codes=$(ts_get "$file" health_codes) || return 1
+    local file=$1 ok= state= key= want= logged= health= codes=
+    ts_vars @"$file" ok=ok state=backend_state key=have_node_key want=want_running \
+        logged=logged_out health=health_available codes=health_codes || return 1
+    [ "$ok" = true ] && [ "$state" = NoState ] && [ "$key" = true ] && [ "$want" = true ] &&
+        [ "$logged" = false ] && [ "$health" = true ] || return 1
     case $codes in \[*\]) ;; *) return 1;; esac
     # NoState also represents a failed state store. Only accept a known healthy
     # persisted profile while its control map is still unavailable.
@@ -873,9 +1266,9 @@ ts_waiting_for_control() {
 
 # Start the daemon and wait for its LocalAPI. This primitive never edits
 # persisted preferences or requests a connection or login. Call ts_config_read
-# first: it sets the port.
+# first: it sets the ports and the compatibility mode.
 ts_daemon_start() {
-    local pid tries taken which
+    local pid tries answers taken which
     [ -x "$DATA/current/tailscaled" ] && [ -x "$DATA/current/tailscale" ] || {
         ts_job_log '未找到已安装的核心，请重新安装插件'; return 1;
     }
@@ -886,19 +1279,44 @@ ts_daemon_start() {
     if ! ts_pid_alive; then
         rm -f "$SOCKET"
         # tailscaled does not fail on a taken port; it listens on a random one,
-        # which the direct-protocol rules do not cover.
-        taken=$("$HELPER" udp-free "$PORT" 2>/dev/null) || taken=
-        case $taken in
-            'busy ipv4') which=IPv4;;
-            'busy ipv6') which=IPv6;;
-            'busy ipv4 ipv6') which='IPv4 和 IPv6';;
-            *) which=;;
-        esac
+        # which the direct-protocol rules do not cover. Its relay does not
+        # start while another program holds the relay port's IPv4 socket, and
+        # serves IPv4 only while one holds the IPv6 socket.
+        if [ "$RELAY" = 1 ]; then answers=$("$HELPER" udp-free "$PORT" "$RELAY_PORT" 2>/dev/null) || answers=
+        else answers=$("$HELPER" udp-free "$PORT" 2>/dev/null) || answers=; fi
+        taken=${answers%%"
+"*}
+        which=$(ts_families "$taken")
         if [ -n "$which" ]; then
             printf '%s %s\n' "$PORT" "${taken#busy }" >"$RUN/port-taken"
             ts_job_log "UDP 端口 ${PORT} 的 ${which} 已被其他程序占用，Tailscale 在 ${which} 上会改用随机端口，「直连协议」对它暂时不起作用；请在插件页面换一个端口"
         else
             rm -f "$RUN/port-taken"
+        fi
+        rm -f "$RUN/relay-port-taken"
+        if [ "$RELAY" = 1 ]; then
+            case $answers in *"
+"*) taken=${answers#*"
+"};; *) taken=;; esac
+            which=$(ts_families "$taken")
+            if [ -n "$which" ]; then
+                printf '%s %s\n' "$RELAY_PORT" "${taken#busy }" >"$RUN/relay-port-taken"
+                case $taken in
+                    *ipv4*) ts_job_log "中继端口 ${RELAY_PORT} 的 ${which} 已被其他程序占用，对等中继无法启动；请在插件页面换一个端口";;
+                    *) ts_job_log "中继端口 ${RELAY_PORT} 的 IPv6 已被其他程序占用，对等中继只能经 IPv4 使用；请在插件页面换一个端口";;
+                esac
+            fi
+        fi
+        # tailscaled 1.98 and later set the kernel's src_valid_mark to 1, which
+        # makes the kernel drop the packets of transparent proxies such as
+        # MC2's TPROXY modes. From 1.106 on this variable keeps it as it is;
+        # older cores ignore it. An earlier start without it may have left 1.
+        if [ "$COMPAT" = 1 ]; then
+            { printf '0\n' >"$TSKS_PROC/sys/net/ipv4/conf/all/src_valid_mark"; } 2>/dev/null ||
+                ts_job_log '无法把内核参数 src_valid_mark 设为 0，透明代理兼容模式可能不起作用'
+            export TS_DEBUG_DISABLE_SRC_VALID_MARK=1
+        else
+            unset TS_DEBUG_DISABLE_SRC_VALID_MARK
         fi
         # The helper redacts credentials while consuming output and rotates a
         # bounded RAM log. Both children close the inherited lifecycle lock.
@@ -909,12 +1327,13 @@ ts_daemon_start() {
         "$DATA/current/tailscaled" --state="$STATE" --socket="$SOCKET" --port="$PORT" \
             9>&- </dev/null >"$RUN/daemon.pipe" 2>&1 &
         pid=$!
+        unset TS_DEBUG_DISABLE_SRC_VALID_MARK
         printf '%s\n' "$pid" >"$RUN/tailscaled.pid"
         ts_job_log '已启动服务，正在检查就绪状态'
     fi
     tries=0
     while [ "$tries" -lt 15 ]; do
-        if ts_status_file "$RUN/start-status.json" && [ "$(ts_get "$RUN/start-status.json" ok)" = true ]; then break; fi
+        if ts_status_file "$RUN/start-status.json" ok; then break; fi
         tries=$((tries + 1))
         sleep 1
     done
@@ -930,7 +1349,8 @@ ts_start() {
     # at the next minute.
     [ "$APP_CONNECTOR" = 1 ] && [ "$APPC_PERIODIC" = 1 ] || rm -f "$RUN/appc-periodic"
     [ "$ENABLE" = 1 ] || { ts_job_log 'Tailscale 未启用'; return 0; }
-    local state want routes= remaining route route_count=0 plan changed=0 current_connector saved_connector
+    local state want routes= remaining route route_count=0 result rc changed=0 current_connector= saved_connector relay=off
+    local ready_want= ready_state=
     # Keep LAN devices off remote routes before the daemon can install any.
     # The firewall apply below completes the rules.
     if [ "$LAN_ROUTES" = 0 ] && ts_lan; then
@@ -940,7 +1360,8 @@ ts_start() {
     ts_daemon_start || return 1
     # Reuse the ready sample's prefs. Do not issue another LocalAPI request;
     # a missing setting is migrated before any managed preference is changed.
-    current_connector=$(ts_get "$RUN/start-status.json" app_connector.advertise) || current_connector=
+    ts_vars @"$RUN/start-status.json" current_connector=app_connector.advertise \
+        ready_want=want_running ready_state=backend_state || :
     case $current_connector in true|false) ;;
         *) ts_job_log '无法读取核心当前的应用连接器设置，未应用设置'; return 1;; esac
     if [ "${TS_CONNECTOR_CAPTURE:-0}" = 1 ]; then
@@ -961,10 +1382,6 @@ ts_start() {
         }
         ts_job_log "已沿用核心当前的应用连接器设置：$state"
     fi
-    # Normalize the updater flags in the same edit as other managed settings:
-    # clientupdate-free cores reject edits while a persisted Apply=true remains.
-    set -- set --netfilter-mode=on "--accept-routes=$(ts_bool "$ACCEPT")" \
-        "--accept-dns=$(ts_bool "$ACCEPT_DNS")" "--advertise-connector=$(ts_bool "$APP_CONNECTOR")" --auto-update=false --update-check=false
     if [ "$ADVERTISE" = 1 ]; then
         ts_lan || { ts_job_log '局域网地址或子网掩码无效，请检查路由器局域网设置'; return 1; }
         routes=$LAN_CIDR; route_count=1
@@ -979,29 +1396,43 @@ ts_start() {
             route_count=$((route_count + 1))
         done
     fi
-    if ! plan=$("$HELPER" routes-plan "$SOCKET" "$routes" "$EXIT_NODE" "$APP_CONNECTOR" 2>/dev/null); then
-        ts_job_log '无法读取当前宣告列表，未应用设置'
-        return 1
-    fi
-    case $plan in
-        keep) ;;
-        "set$(printf '\t')"*)
-            changed=1
-            set -- "$@" "--advertise-exit-node=$(ts_bool "$EXIT_NODE")" "--advertise-routes=${plan#*"$(printf '\t')"}"
-            ;;
-        *) ts_job_log '宣告列表计算结果无效，未应用设置'; return 1;;
+    # One helper edit writes every managed preference. The updater is turned
+    # off in the same edit: cores built without it refuse every edit while a
+    # saved Apply=true remains.
+    [ "$RELAY" = 0 ] || relay=$RELAY_PORT
+    result=$("$HELPER" apply-prefs "$SOCKET" "$routes" "$EXIT_NODE" "$APP_CONNECTOR" "$ACCEPT" "$ACCEPT_DNS" "$relay" 2>/dev/null) &&
+        rc=0 || rc=$?
+    case $rc in
+        0) ;;
+        3) ts_job_log '无法读取核心当前的设置，未应用设置'; return 1;;
+        # tailscaled checked the merged preferences and gave its reason.
+        5) ts_job_log "Tailscale 拒绝了这组设置，没有做任何改动：${result#refused }"; return 1;;
+        *) ts_job_log '无法应用 Tailscale 设置，请检查本机服务状态'; return 1;;
     esac
-    ts_cli "$@" >/dev/null 2>&1 || { ts_job_log '无法应用 Tailscale 设置，请检查本机服务状态'; return 1; }
-    want=$(ts_get "$RUN/start-status.json" want_running)
-    state=$(ts_get "$RUN/start-status.json" backend_state)
+    case $result in
+        'keep '*) ;;
+        'set '*) changed=1;;
+        *) ts_job_log '无法确认 Tailscale 设置的结果，请查看诊断摘要'; return 1;;
+    esac
+    # RUN/relay-on marks a relay port written to the core; the firewall opens
+    # it only then.
+    case ${result#* } in
+        on) rm -f "$RUN/relay-closed" "$RUN/relay-foreign"; : >"$RUN/relay-on" || return 1;;
+        off) rm -f "$RUN/relay-on" "$RUN/relay-foreign";;
+        unsupported)
+            rm -f "$RUN/relay-on" "$RUN/relay-foreign"
+            [ "$RELAY" = 0 ] || ts_job_log '当前核心不支持对等中继，需要 1.86 或更新的核心；设置已保存，更新核心后生效';;
+        *) ts_job_log '无法确认 Tailscale 设置的结果，请查看诊断摘要'; return 1;;
+    esac
+    want=$ready_want; state=$ready_state
     if [ "$startup" = manual ] && { [ "$want" != true ] || [ "$state" = NeedsLogin ]; }; then
         ts_bound 15 "$HELPER" connect "$SOCKET" >/dev/null 2>&1 || {
             ts_job_log '无法发起连接或登录，请查看诊断摘要'; return 1;
         }
     fi
     ts_firewall_apply || { ts_job_log '防火墙设置失败，请检查防火墙状态和诊断摘要'; return 1; }
-    ts_status_file "$RUN/start-status.json" || return 1
-    state=$(ts_get "$RUN/start-status.json" backend_state)
+    state=
+    ts_status_vars "$RUN/start-status.json" state=backend_state || return 1
     case $state in NeedsLogin|NeedsMachineAuth) ts_job_log '需要登录或设备授权，请前往插件页面完成授权';;
         Running|Starting|Stopped) ts_job_log '服务设置已应用';;
         NoState)
@@ -1019,15 +1450,13 @@ ts_start() {
 # Self queries are best effort: DNS policy and control-plane propagation may
 # delay learning, but neither should roll back an otherwise healthy startup.
 ts_appc_prime() {
-    local file="$RUN/appc-prime.$$" assigned primed learned wildcards denied
+    local file="$RUN/appc-prime.$$" assigned= primed= learned= wildcards= denied=
     if ! ts_bound 20 "$HELPER" appc-prime "$SOCKET" >"$file" 2>/dev/null; then
         rm -f "$file"
         ts_job_log '应用连接器：自查暂未完成，将在设备访问所分配域名时学习'
         return 0
     fi
-    assigned=$(ts_get "$file" assigned); primed=$(ts_get "$file" primed)
-    learned=$(ts_get "$file" learned); wildcards=$(ts_get "$file" wildcards)
-    denied=$(ts_get "$file" denied)
+    ts_vars @"$file" assigned=assigned primed=primed learned=learned wildcards=wildcards denied=denied || :
     rm -f "$file"
     if ! ts_uint "$assigned" || ! ts_uint "$primed" || ! ts_uint "$learned" || ! ts_uint "$wildcards"; then
         ts_job_log '应用连接器：无法读取自查结果，请查看诊断摘要'
@@ -1053,10 +1482,13 @@ ts_stop() {
     if ts_pid_alive; then
         pid=$(cat "$RUN/tailscaled.pid")
         kill "$pid" 2>/dev/null || :
-        while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 10 ]; do sleep 1; tries=$((tries + 1)); done
+        # An ended daemon has let go of its port and socket, even before its
+        # parent reaps it; only one that still runs is waited for.
+        while ts_pid_matches "$pid" && [ "$tries" -lt 10 ]; do sleep 1; tries=$((tries + 1)); done
         if kill -0 "$pid" 2>/dev/null && ts_pid_alive; then kill -KILL "$pid" 2>/dev/null || :; fi
     fi
-    rm -f "$RUN/tailscaled.pid" "$RUN/logger.pid" "$RUN/daemon.pipe" "$SOCKET" "$RUN/port-taken"
+    rm -f "$RUN/tailscaled.pid" "$RUN/logger.pid" "$RUN/daemon.pipe" "$SOCKET" "$RUN/port-taken" \
+        "$RUN/relay-port-taken" "$RUN/relay-on" "$RUN/relay-closed" "$RUN/relay-foreign" "$RUN/daemon-fds"
     ts_firewall_remove
     ts_job_log '服务已停止，连接身份已保留'
 }
@@ -1110,13 +1542,9 @@ ts_wan_healthy() {
 }
 
 ts_watch_confirm() {
-    local kind=$1 ok=false state want logged sync monitoring online health
-    if ts_status_file "$RUN/watchdog-confirm.json"; then
-        ok=$(ts_get "$RUN/watchdog-confirm.json" ok)
-        state=$(ts_get "$RUN/watchdog-confirm.json" backend_state)
-        want=$(ts_get "$RUN/watchdog-confirm.json" want_running)
-        logged=$(ts_get "$RUN/watchdog-confirm.json" logged_out)
-        sync=$(ts_get "$RUN/watchdog-confirm.json" sync_enabled)
+    local kind=$1 ok=false state= want= logged= sync= monitoring= online= health=
+    if ts_status_vars "$RUN/watchdog-confirm.json" ok=ok state=backend_state want=want_running logged=logged_out \
+            sync=sync_enabled monitoring=monitoring_available online=online health=health_codes; then
         case $state in NeedsLogin|NeedsMachineAuth|Stopped) WD_FAILURES=0; WD_CONTROL=0; ts_watch_save; return 1;; esac
         if [ "$want" = false ] || [ "$logged" = true ] || [ "$sync" = false ]; then
             WD_FAILURES=0; WD_CONTROL=0; ts_watch_save; return 1
@@ -1129,9 +1557,6 @@ ts_watch_confirm() {
         return 0
     fi
     if [ "$ok" = true ] && ts_pid_alive; then
-        monitoring=$(ts_get "$RUN/watchdog-confirm.json" monitoring_available)
-        online=$(ts_get "$RUN/watchdog-confirm.json" online)
-        health=$(ts_get "$RUN/watchdog-confirm.json" health_codes)
         if [ "$monitoring" = true ] && { [ "$online" = false ] || printf '%s' "$health" | grep -q '"mapresponse-timeout"'; }; then
             ts_wan_healthy
             return $?
@@ -1144,15 +1569,53 @@ ts_watch_confirm() {
 # Keeps the plugin rules matching the daemon's addresses and the live tables,
 # independently of automatic service recovery. LISTED is 1 after ts_hooks_read.
 ts_firewall_maintenance() {
-    local sample=$1 listed=$2 ips applied reason= retries
-    [ "$(ts_get "$sample" ok)" = true ] || return 0
-    ips=$(ts_get "$sample" ips) || ips=
-    case $ips in ''|'[]'|null) ;; *)
+    local sample=$1 listed=$2 reason= retries relay= relay_change= foreign foreign_before= foreign_change=0
+    [ "$ws_ok" = true ] || return 0
+    case $ws_ips in ''|'[]'|null) ;; *)
         # This completes address-dependent setup after login or an address change.
-        applied=$(ts_get "$RUN/firewall-status.json" ips) || applied=
-        [ "$ips" = "$applied" ] || reason='已根据当前 Tailscale 地址刷新防火墙规则';;
+        [ "$ws_ips" = "$fw_applied" ] || reason='已根据当前 Tailscale 地址刷新防火墙规则';;
     esac
     [ ! -f "$RUN/nat-pending" ] || [ -n "$reason" ] || reason='已在防火墙重建后刷新插件规则'
+    # A relay the core stopped, such as when the control plane turns it off,
+    # must not leave its port open to whichever program takes it next. The
+    # port opens again once the relay listens. Unknown counts as neither. A
+    # relay the core was given another port for, such as with its CLI, does
+    # not listen on the port the plugin opens; the core's preferences tell
+    # its port even where it cannot tell whether the relay listens.
+    if [ -f "$RUN/relay-on" ]; then
+        relay=$ws_relay
+        case $ws_relay_port in ''|null) ;; *) [ "$ws_relay_port" = "$RELAY_PORT" ] || relay=false;; esac
+        case $relay in
+            false) if [ ! -f "$RUN/relay-closed" ]; then
+                    relay_change=close
+                    : >"$RUN/relay-closed" || return 1
+                    [ -n "$reason" ] || reason='对等中继没有在插件设置的端口上监听，已暂停放行中继端口'
+                fi;;
+            true) if [ -f "$RUN/relay-closed" ]; then
+                    relay_change=open
+                    rm -f "$RUN/relay-closed"
+                    [ -n "$reason" ] || reason='对等中继恢复监听，已重新放行中继端口'
+                fi;;
+        esac
+        # A family in which another program holds the relay port now gets no
+        # relay rule, as one held when the daemon started gets none: the relay
+        # may have bound the port again without that family, as tailscaled
+        # does when only its IPv6 socket fails.
+        if foreign=$(ts_udp_foreign "$RELAY_PORT"); then
+            [ -z "$foreign" ] || foreign="$RELAY_PORT $foreign"
+            foreign_before=$(cat "$RUN/relay-foreign" 2>/dev/null)
+            if [ "$foreign" != "$foreign_before" ]; then
+                foreign_change=1
+                if [ -n "$foreign" ]; then
+                    printf '%s\n' "$foreign" >"$RUN/relay-foreign" || return 1
+                    [ -n "$reason" ] || reason="中继端口 ${RELAY_PORT} 的 $(ts_families "busy ${foreign#* }") 被其他程序占用，已停止在这里放行中继端口"
+                else
+                    rm -f "$RUN/relay-foreign"
+                    [ -n "$reason" ] || reason='中继端口不再被其他程序占用，已恢复中继端口的规则'
+                fi
+            fi
+        fi
+    fi
     if [ -z "$reason" ] && [ "$listed" = 1 ] && ! ts_plugin_hooks_present; then
         reason='插件防火墙规则已被固件重建清除，已重新应用'
     fi
@@ -1171,8 +1634,20 @@ ts_firewall_maintenance() {
         reason=retry
     fi
     [ -n "$reason" ] || return 0
-    # Reuse the sample instead of issuing another LocalAPI request.
-    ts_firewall_apply "$sample" || return 1
+    # Reuse the sample instead of issuing another LocalAPI request. The relay
+    # marker is what the apply reads; a failed apply puts it back, so the next
+    # minute sees the change again and retries.
+    if ! ts_firewall_apply "$sample"; then
+        case $relay_change in
+            close) rm -f "$RUN/relay-closed";;
+            open) : >"$RUN/relay-closed";;
+        esac
+        if [ "$foreign_change" = 1 ]; then
+            if [ -n "$foreign_before" ]; then printf '%s\n' "$foreign_before" >"$RUN/relay-foreign"
+            else rm -f "$RUN/relay-foreign"; fi
+        fi
+        return 1
+    fi
     if [ "$reason" != retry ]; then ts_job_log "$reason"
     elif [ ! -f "$RUN/firewall-retry" ]; then ts_job_log '已补上之前未能设置的防火墙规则'
     fi
@@ -1185,7 +1660,7 @@ ts_appc_periodic() {
     local sample=$1 file="$RUN/appc-periodic" result="$RUN/appc-periodic.$$" now last=0 reported= notice=
     local key value assigned= primed= learned= wildcards= denied=
     if [ "$APP_CONNECTOR" != 1 ] || [ "$APPC_PERIODIC" != 1 ]; then rm -f "$file"; return 0; fi
-    [ "$(ts_get "$sample" backend_state)" = Running ] || return 0
+    [ "$ws_state" = Running ] || return 0
     now=$(ts_now)
     ts_uint "$now" || return 0
     if [ -f "$file" ]; then
@@ -1200,9 +1675,7 @@ ts_appc_periodic() {
     # A clock set backwards must not postpone learning by the same amount.
     if [ "$last" != 0 ] && [ "$now" -ge "$last" ] && [ "$((now - last))" -lt 1800 ]; then return 0; fi
     if ts_bound 20 "$HELPER" appc-prime "$SOCKET" >"$result" 2>/dev/null; then
-        assigned=$(ts_get "$result" assigned); primed=$(ts_get "$result" primed)
-        learned=$(ts_get "$result" learned); wildcards=$(ts_get "$result" wildcards)
-        denied=$(ts_get "$result" denied)
+        ts_vars @"$result" assigned=assigned primed=primed learned=learned wildcards=wildcards denied=denied || :
     fi
     rm -f "$result"
     if ! ts_uint "$assigned" || ! ts_uint "$primed" || ! ts_uint "$learned" || ! ts_uint "$wildcards"; then
@@ -1229,6 +1702,17 @@ ts_appc_periodic() {
         mv -f "$file.new" "$file"; } 2>/dev/null || rm -f "$file.new"
 }
 
+# Reads every field of the minute sample that the minute task uses, and the
+# addresses the firewall was last applied for, with one helper start.
+# Samples LocalAPI into FILE and reads what the watchdog checks.
+ts_watch_sample() {
+    ws_ok= ws_state= ws_want= ws_logged= ws_sync= ws_monitoring= ws_online= ws_health= ws_ips= ws_relay= ws_relay_port= fw_applied=
+    ts_status_vars "$1" ws_ok=ok ws_state=backend_state ws_want=want_running ws_logged=logged_out \
+            ws_sync=sync_enabled ws_monitoring=monitoring_available ws_online=online ws_health=health_codes \
+            ws_ips=ips ws_relay=relay.listening ws_relay_port=relay.port \
+        @"$RUN/firewall-status.json" fw_applied=ips
+}
+
 ts_watchdog_run() {
     # Only explicit lifecycle/core operations recover interrupted transactions.
     # A cron tick must not race or consume recovery budget for a pending update.
@@ -1236,7 +1720,7 @@ ts_watchdog_run() {
     ts_config_read || return 1
     [ "$ENABLE" = 1 ] && [ ! -f "$RUN/manual-stop" ] || return 0
     local sampled=0 listed=0 repair
-    if ts_status_file "$RUN/watchdog-status.json"; then
+    if ts_watch_sample "$RUN/watchdog-status.json"; then
         sampled=1
         ! ts_hooks_read || listed=1
         if [ "$listed" = 1 ] && ts_netfilter_lost "$RUN/watchdog-status.json"; then
@@ -1251,7 +1735,7 @@ ts_watchdog_run() {
     NOW=$(ts_now)
     ts_uint "$NOW" || return 1
     ts_watch_read
-    local started state ok want logged sync monitoring health online trigger=0 reason=
+    local started ok trigger=0 reason=
     started=$(cat "$RUN/started-at" 2>/dev/null)
     if ! ts_uint "$started"; then
         # A lost RAM directory should grant boot grace once, not on each tick.
@@ -1260,15 +1744,10 @@ ts_watchdog_run() {
     fi
     if [ "$NOW" -lt "$started" ] || [ "$((NOW - started))" -lt 180 ]; then return 0; fi
     if [ "$sampled" = 1 ]; then
-        ok=$(ts_get "$RUN/watchdog-status.json" ok)
-        state=$(ts_get "$RUN/watchdog-status.json" backend_state)
-        want=$(ts_get "$RUN/watchdog-status.json" want_running)
-        logged=$(ts_get "$RUN/watchdog-status.json" logged_out)
-        sync=$(ts_get "$RUN/watchdog-status.json" sync_enabled)
-        monitoring=$(ts_get "$RUN/watchdog-status.json" monitoring_available)
+        ok=$ws_ok
         # Login, pending approval and explicit CLI down are deliberate states.
-        case $state in NeedsLogin|NeedsMachineAuth|Stopped) WD_FAILURES=0; WD_CONTROL=0; ts_watch_save; return 0;; esac
-        if [ "$want" = false ] || [ "$logged" = true ] || [ "$sync" = false ]; then WD_FAILURES=0; WD_CONTROL=0; ts_watch_save; return 0; fi
+        case $ws_state in NeedsLogin|NeedsMachineAuth|Stopped) WD_FAILURES=0; WD_CONTROL=0; ts_watch_save; return 0;; esac
+        if [ "$ws_want" = false ] || [ "$ws_logged" = true ] || [ "$ws_sync" = false ]; then WD_FAILURES=0; WD_CONTROL=0; ts_watch_save; return 0; fi
     else ok=false; fi
     if [ "$ok" != true ] || ! ts_pid_alive; then
         [ "$WD_FAILURES" -ge 3 ] || WD_FAILURES=$((WD_FAILURES + 1))
@@ -1276,9 +1755,7 @@ ts_watchdog_run() {
         [ "$WD_FAILURES" -lt 3 ] || { trigger=service; reason='local service unavailable'; }
     else
         WD_FAILURES=0
-        online=$(ts_get "$RUN/watchdog-status.json" online)
-        health=$(ts_get "$RUN/watchdog-status.json" health_codes)
-        if [ "$monitoring" = true ] && { [ "$online" = false ] || printf '%s' "$health" | grep -q '"mapresponse-timeout"'; }; then
+        if [ "$ws_monitoring" = true ] && { [ "$ws_online" = false ] || printf '%s' "$ws_health" | grep -q '"mapresponse-timeout"'; }; then
             [ "$WD_CONTROL" -gt 0 ] || WD_CONTROL=$NOW
             if [ "$NOW" -ge "$WD_CONTROL" ] && [ "$((NOW - WD_CONTROL))" -ge 600 ]; then
                 trigger=control; reason='control connection unavailable with healthy WAN'
@@ -1305,40 +1782,58 @@ ts_watchdog_run() {
     ts_restart automatic
 }
 
+# True when VERSION, such as 1.106.3, is MAJOR.MINOR or later.
+ts_version_at_least() {
+    local major minor
+    case $1 in [0-9]*.[0-9]*.[0-9]*) ;; *) return 1;; esac
+    major=${1%%.*}; minor=${1#*.}; minor=${minor%%.*}
+    case $major$minor in *[!0-9]*) return 1;; esac
+    [ "${#major}" -le 4 ] && [ "${#minor}" -le 4 ] || return 1
+    [ "$major" -gt "$2" ] || { [ "$major" -eq "$2" ] && [ "$minor" -ge "$3" ]; }
+}
+
 ts_status_json() {
-    local file="$RUN/status-query.$$" backend=Unavailable online=null codes='[]' messages='[]'
-    local auth= monitoring=false version= version_long= installed= available= rollback=false error= now statusok=false
+    local file="$RUN/status-query.$$" backend= online= codes= messages=
+    local auth= monitoring= version= version_long= installed= available= rollback=false error= now statusok=
     local routes='{"advertised":[],"primary":[]}' app_connector='{"advertise":null,"tags":[],"assigned_domains":[],"wildcards":0,"learned":{},"error":"local_api_unavailable"}'
     local installed_build= available_build= update_available=false previous= previous_build= current_target= offered_target= available_arch=
-    local cleanup=false keep arch
+    local cleanup=false keep arch= relay_port= relay_listening= relay_sessions= svm=
+    local compat_supported=null relay_supported=null
     ts_config_read || { ENABLE=0; WATCHDOG=0; error=invalid_configuration; }
-    if ts_status_file "$file"; then
-        statusok=$(ts_get "$file" ok)
-        [ "$statusok" = true ] || [ -n "$error" ] || error=local_api_unavailable
-        backend=$(ts_get "$file" backend_state)
-        online=$(ts_get "$file" online)
-        codes=$(ts_get "$file" health_codes)
-        messages=$(ts_get "$file" health_messages)
-        auth=$(ts_get "$file" auth_url)
-        monitoring=$(ts_get "$file" monitoring_available)
-        version=$(ts_get "$file" version)
-        version_long=$(ts_get "$file" version_long) || version_long=
-        routes=$(ts_get "$file" routes) || routes='{"advertised":[],"primary":[]}'
-        app_connector=$(ts_get "$file" app_connector) || app_connector='{"advertise":null,"tags":[],"assigned_domains":[],"wildcards":0,"learned":{},"error":"local_api_unavailable"}'
-    else [ -n "$error" ] || error=local_api_unavailable; fi
     rm -f "$file"
+    # One helper start samples LocalAPI and reads the core records. A field the
+    # sample lacks reads as empty; the checks below fill in what the page
+    # needs. Without a sample the core records are still read.
+    set -- @"$DATA/current/descriptor.json" installed=version installed_build=build arch=arch \
+        @"$DATA/available.json" available=version available_build=build available_arch=arch \
+        @"$DATA/previous/descriptor.json" previous=version previous_build=build
+    if ! ts_status_vars "$file" statusok=ok backend=backend_state online=online codes=health_codes \
+            messages=health_messages auth=auth_url monitoring=monitoring_available version=version \
+            version_long=version_long routes=routes app_connector=app_connector relay_port=relay.port \
+            relay_listening=relay.listening relay_sessions=relay.sessions "$@"; then
+        backend=Unavailable
+        [ -n "$error" ] || error=local_api_unavailable
+        ts_vars "$@" || :
+    fi
+    rm -f "$file"
+    [ "$statusok" = true ] || [ -n "$error" ] || error=local_api_unavailable
     case $online in true|false|null) ;; *) online=null;; esac
     case $monitoring in true|false) ;; *) monitoring=false;; esac
     [ -n "$codes" ] || codes='[]'
     [ -n "$messages" ] || messages='[]'
-    installed=$(ts_get "$DATA/current/descriptor.json" version) || installed=
-    installed_build=$(ts_get "$DATA/current/descriptor.json" build) || installed_build=
-    arch=$(ts_get "$DATA/current/descriptor.json" arch) || arch=
     case $arch in arm|arm64) ;; *) arch=;; esac
     [ -n "$version" ] || version=$installed
-    available=$(ts_get "$DATA/available.json" version) || available=
-    available_build=$(ts_get "$DATA/available.json" build) || available_build=
-    available_arch=$(ts_get "$DATA/available.json" arch) || available_arch=
+    # The compatibility mode needs 1.106, the relay 1.86; unknown without a version.
+    if [ -n "$version" ]; then
+        compat_supported=false; relay_supported=false
+        ! ts_version_at_least "$version" 1 106 || compat_supported=true
+        ! ts_version_at_least "$version" 1 86 || relay_supported=true
+    fi
+    svm=$(ts_sysctl net/ipv4/conf/all/src_valid_mark) || svm=null
+    case $svm in [0-9]) ;; *) svm=null;; esac
+    case $relay_port in [1-9]*) case $relay_port in *[!0-9]*) relay_port=null;; esac;; *) relay_port=null;; esac
+    case $relay_listening in true|false) ;; *) relay_listening=null;; esac
+    case $relay_sessions in 0|[1-9]*) case $relay_sessions in *[!0-9]*) relay_sessions=null;; esac;; *) relay_sessions=null;; esac
     # This library only declares functions. Reuse the updater's pointer
     # validation and compare the exact version/build/architecture target.
     if [ -f "$KSROOT/scripts/tailscale_core_lib.sh" ]; then
@@ -1352,7 +1847,7 @@ ts_status_json() {
     if [ -n "$current_target" ] && printf '%s\n' "$available" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' &&
         printf '%s\n' "$available_build" | grep -Eq '^r[1-9][0-9]*$'; then
         case $available_arch in arm|arm64)
-            if [ "$available_arch" = "$(ts_get "$DATA/current/descriptor.json" arch)" ]; then
+            if [ "$available_arch" = "$arch" ]; then
                 offered_target=cores/$available-$available_build-$available_arch
                 [ "$current_target" = "$offered_target" ] || update_available=true
             fi
@@ -1363,14 +1858,15 @@ ts_status_json() {
     # target. Hide an invalid/uncomparable cache rather than label it equal.
     [ -n "$offered_target" ] || { available=; available_build=; }
     [ ! -x "$DATA/previous/tailscaled" ] || rollback=true
-    previous=$(ts_get "$DATA/previous/descriptor.json" version) || previous=
-    previous_build=$(ts_get "$DATA/previous/descriptor.json" build) || previous_build=
     NOW=$(ts_now); ts_watch_read
     local last=
     [ "$WD_LAST" = 0 ] || last=$WD_LAST
-    printf '{"schema":1,"enabled":%s,"plugin_version":"3.5.1","core_version":%s,"backend_state":%s,"online":%s,"health_codes":%s,"health_messages":%s,"auth_url":%s,"monitoring_available":%s,"watchdog":{"enabled":%s,"last_recovery":%s,"count_24h":%s},"core":{"installed":%s,"installed_build":%s,"available":%s,"available_build":%s,"update_available":%s,"previous":%s,"previous_build":%s,"can_rollback":%s,"can_cleanup":%s,"keep_previous":%s,"arch":%s}' \
+    printf '{"schema":1,"enabled":%s,"plugin_version":"3.6.0","core_version":%s,"backend_state":%s,"online":%s,"health_codes":%s,"health_messages":%s,"auth_url":%s,"monitoring_available":%s,"watchdog":{"enabled":%s,"last_recovery":%s,"count_24h":%s},"core":{"installed":%s,"installed_build":%s,"available":%s,"available_build":%s,"update_available":%s,"previous":%s,"previous_build":%s,"can_rollback":%s,"can_cleanup":%s,"keep_previous":%s,"arch":%s}' \
         "$(ts_bool "$ENABLE")" "$(ts_quote "$version")" "$(ts_quote "$backend")" "$online" "$codes" "$messages" "$(ts_quote "$auth")" "$monitoring" "$(ts_bool "$WATCHDOG")" "$(ts_quote "$last")" "$WD_COUNT" "$(ts_quote "$installed")" "$(ts_quote "$installed_build")" "$(ts_quote "$available")" "$(ts_quote "$available_build")" "$update_available" "$(ts_quote "$previous")" "$(ts_quote "$previous_build")" "$rollback" "$cleanup" "$(ts_bool "$keep")" "$(ts_quote "$arch")"
     printf ',"core_version_long":%s,"routes":%s,"app_connector":%s' "$(ts_quote "$version_long")" "$routes" "$app_connector"
+    printf ',"proxy_compat":{"enabled":%s,"supported":%s,"src_valid_mark":%s},"relay":{"enabled":%s,"supported":%s,"port":%s,"listening":%s,"sessions":%s}' \
+        "$(ts_bool "${COMPAT:-0}")" "$compat_supported" "$svm" "$(ts_bool "${RELAY:-0}")" "$relay_supported" \
+        "$relay_port" "$relay_listening" "$relay_sessions"
     [ -z "$error" ] || printf ',"error":%s' "$(ts_quote "$error")"
     printf '}\n'
 }
@@ -1392,15 +1888,71 @@ ts_connector_restore_migration() {
     }
 }
 
+# Checks with one helper start that no other program holds the ports given as
+# LABEL PORT pairs, at most two. Otherwise fails the job and names the port.
+ts_ports_free() {
+    local answers answer label port sep
+    [ "$#" != 0 ] || return 0
+    if [ "$#" = 2 ]; then answers=$("$HELPER" udp-free "$2" 2>/dev/null) || answers=
+    else answers=$("$HELPER" udp-free "$2" "$4" 2>/dev/null) || answers=; fi
+    while [ "$#" -ge 2 ]; do
+        label=$1 port=$2
+        shift 2
+        answer=${answers%%"
+"*}
+        answers=${answers#*"
+"}
+        case $answer in
+            free) ;;
+            'busy ipv4'|'busy ipv6'|'busy ipv4 ipv6')
+                ts_job_log "$label $port 已被其他程序占用"
+                ts_job_write failed configuration "$label $port 已被其他程序占用，未应用设置；请换一个端口"
+                return 1;;
+            *)
+                case $label in [A-Za-z]*) sep=' ';; *) sep=;; esac
+                ts_job_log "无法检查$sep$label $port 是否被占用"
+                ts_job_write failed configuration "无法检查$sep$label $port 是否被占用，未应用设置；请稍后重试"
+                return 1;;
+        esac
+    done
+}
+
+# Fails the job when another program holds a port that a submission of BITS,
+# a changed PORT and a changed RELAY_PORT newly gives the service: a changed
+# UDP port, or the relay port when the relay is turned on or moved. tailscaled
+# would quietly listen on a random port instead of a taken one, and its relay
+# would not start. A port the saved settings give the service is not checked:
+# its daemon holds it.
+ts_new_ports_free() {
+    local bits=$1 port=$2 relay_port=$3 relay held
+    ts_saved_ports
+    relay=$SAVED_RELAY
+    [ "${#bits}" != 14 ] || relay=${bits#?????????????}
+    held=" $SAVED_PORT "
+    [ "$SAVED_RELAY" = 0 ] || held="$held$SAVED_RELAY_PORT "
+    relay_port=${relay_port:-$SAVED_RELAY_PORT}
+    set --
+    if [ -n "$port" ]; then
+        case $held in *" $port "*) ;; *) set -- "UDP 端口" "$port";; esac
+    fi
+    if [ "$relay" = 1 ] && [ -n "$relay_port" ]; then
+        case $held in *" $relay_port "*) ;; *) set -- "$@" 中继端口 "$relay_port";; esac
+    fi
+    ts_ports_free "$@"
+}
+
 ts_mutation() {
-    local action=$1 rc=0 bits= has_bits=0 routes= port= has_port=0 old_running=0 old_manual=0 applied=0 patience=0
+    local action=$1 rc=0 bits= has_bits=0 routes= port= has_port=0 relay_port= has_relay_port=0 relay
+    local old_running=0 old_manual=0 applied=0 patience=0
     local TS_CONNECTOR_CAPTURE=0 TS_CONNECTOR_BEFORE= TS_LOCK_WAITED=0
     if [ "$action" = web_submit ] && [ "$#" -gt 1 ]; then
         bits=$2; has_bits=1
-        # A snapshot with the route list may also carry the port: a page sends
-        # it only when the port changed.
+        # A snapshot with the route list may also carry the UDP port, and a
+        # fourteen-bit one the relay port after it. A page sends a port only
+        # when it changed, and "-" for an unchanged UDP port before the relay port.
         if ! ts_bits_valid "$bits" || { [ "${#bits}" = 7 ] && [ "$#" != 2 ]; } ||
-            { [ "${#bits}" != 7 ] && [ "$#" != 3 ] && [ "$#" != 4 ]; }; then
+            { [ "${#bits}" = 14 ] && { [ "$#" -lt 3 ] || [ "$#" -gt 5 ]; }; } ||
+            { [ "${#bits}" != 7 ] && [ "${#bits}" != 14 ] && [ "$#" != 3 ] && [ "$#" != 4 ]; }; then
             ts_reply '{"accepted":false,"error":"invalid_config_snapshot"}'
             return 1
         fi
@@ -1411,12 +1963,29 @@ ts_mutation() {
             fi
             routes=$ROUTES_VALUE
         fi
-        if [ "$#" = 4 ]; then
+        if [ "$#" -ge 4 ] && { [ "${#bits}" != 14 ] || [ "$4" != - ]; }; then
             if ! ts_port_valid "$4"; then
                 ts_reply '{"accepted":false,"error":"invalid_port"}'
                 return 1
             fi
             port=$4; has_port=1
+        fi
+        if [ "$#" = 5 ] && [ "$5" != - ]; then
+            if ! ts_port_valid "$5"; then
+                ts_reply '{"accepted":false,"error":"invalid_relay_port"}'
+                return 1
+            fi
+            relay_port=$5; has_relay_port=1
+        fi
+        # The saved values stand in for those not sent. The settings are read
+        # again under the lock, where a conflict makes them invalid.
+        ts_saved_ports
+        relay=$SAVED_RELAY
+        [ "${#bits}" != 14 ] || relay=${bits#?????????????}
+        if [ "$relay" = 1 ] && [ -n "${port:-$SAVED_PORT}" ] &&
+            [ "${port:-$SAVED_PORT}" = "${relay_port:-$SAVED_RELAY_PORT}" ]; then
+            ts_reply '{"accepted":false,"error":"relay_port_conflict"}'
+            return 1
         fi
     fi
     # Nothing retries a firmware boot or WAN event, and the firmware runs its
@@ -1451,22 +2020,8 @@ ts_mutation() {
         return 1
     fi
     if [ "$has_bits" = 1 ]; then
-        # tailscaled would quietly listen on a random port instead of a taken
-        # one. The service still holds the current port, never the new one.
-        if [ "$has_port" = 1 ] && [ "$port" != "$(ts_read_port 2>/dev/null)" ]; then
-            case $("$HELPER" udp-free "$port" 2>/dev/null) in
-                free) ;;
-                'busy ipv4'|'busy ipv6'|'busy ipv4 ipv6')
-                    ts_job_log "UDP 端口 $port 已被其他程序占用"
-                    ts_job_write failed configuration "UDP 端口 $port 已被其他程序占用，未应用设置；请换一个端口"
-                    return 1;;
-                *)
-                    ts_job_log "无法检查 UDP 端口 $port 是否被占用"
-                    ts_job_write failed configuration "无法检查 UDP 端口 $port 是否被占用，未应用设置；请稍后重试"
-                    return 1;;
-            esac
-        fi
-        if ! ts_config_snapshot "$bits" "$has_port"; then
+        if [ "${#bits}" != 7 ] && ! ts_new_ports_free "$bits" "$port" "$relay_port"; then return 1; fi
+        if ! ts_config_snapshot "$bits" "$has_port" "$has_relay_port"; then
             ts_job_write failed configuration '无法备份当前设置，未应用更改；请检查存储空间后重试'
             return 1
         fi
@@ -1476,7 +2031,8 @@ ts_mutation() {
         ts_pid_alive && old_running=1
         [ ! -f "$RUN/manual-stop" ] || old_manual=1
         if ! ts_config_bits_apply "$bits" "$routes" ||
-            { [ "$has_port" = 1 ] && ! dbus set "tailscale_port=$port" >/dev/null 2>&1; }; then
+            { [ "$has_port" = 1 ] && ! dbus set "tailscale_port=$port" >/dev/null 2>&1; } ||
+            { [ "$has_relay_port" = 1 ] && ! dbus set "tailscale_relay_port=$relay_port" >/dev/null 2>&1; }; then
             ts_config_restore || ts_job_log '未能完整恢复原设置，请在插件页面检查并重新应用设置'
             ts_job_write failed configuration '设置保存失败，已尝试恢复原设置；请检查操作日志和当前设置'
             return 1
@@ -1510,7 +2066,8 @@ ts_mutation() {
             ts_job_log '原设置恢复失败，请在插件页面检查并重新应用设置'
         fi
     fi
-    [ "$has_bits" = 0 ] || rm -f "$RUN/config.previous" "$RUN/config.routes.previous" "$RUN/config.routes.invalid" "$RUN/config.port.previous"
+    [ "$has_bits" = 0 ] || rm -f "$RUN/config.previous" "$RUN/config.routes.previous" "$RUN/config.routes.invalid" "$RUN/config.port.previous" "$RUN/config.relay-port.previous" \
+        "$RUN"/config.value.*.previous
     if [ "$rc" = 0 ]; then ts_job_write success complete '操作已完成'; else ts_job_write failed failed '操作失败，请查看下方日志了解原因'; fi
     [ "$rc" = 0 ] || [ -n "$ID" ] || ts_syslog "$action 失败；原因见 $RUN/events.log"
     ts_unlock

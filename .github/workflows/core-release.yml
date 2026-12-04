@@ -74,14 +74,19 @@ jobs:
             build/helper-toolchain.json
           if-no-files-found: error
           retention-days: 90
-  build:
-    # Only compiles: the cores, the helper and the smoke tests' state
-    # generators, which need the locked core source. Every check runs in the
-    # jobs below, side by side, and publish waits for all of them.
+  build-core:
+    # Only compiles. Each architecture's core gets a runner of its own, so the
+    # compiler and UPX have every CPU; its offline state generator builds
+    # after it from the same extracted source and module cache. Every check
+    # runs in the jobs below, side by side, and publish waits for all of them.
+    name: Build core ${{ matrix.arch }}
     needs: check
     if: needs.check.outputs.needed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      matrix:
+        arch: [arm, arm64]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -90,32 +95,54 @@ jobs:
         with:
           name: core-dependency-lock
           path: build
-      - name: Build official core, verifier and smoke-test fixtures
+      - name: Build official core and smoke-test fixture
         env:
           GH_TOKEN: ${{ github.token }}
           CORE_VERSION: ${{ needs.check.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          python3 tools/build_core.py --version "$CORE_VERSION" --lock build/core-lock.json --jobs "$(nproc)"
-          python3 tools/build_helper.py
-          python3 tools/build_core_fixture.py
+          python3 tools/build_core.py --version "$CORE_VERSION" --lock build/core-lock.json --arch "$ARCH" --jobs "$(nproc)"
+          python3 tools/build_core_fixture.py --arch "$ARCH"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: core-build
+          name: core-build-${{ matrix.arch }}
           retention-days: 14
           if-no-files-found: error
           path: |
-            build/cores/
-            build/helpers/
-            build/tsks-helper
+            build/cores/${{ matrix.arch }}/
+            build/core-fixtures/${{ matrix.arch }}/
             build/core-build.json
             build/core-lock.json
+  build-helper:
+    name: Build helper
+    needs: check
+    if: needs.check.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: core-dependency-lock
+          path: build
+      - name: Build verifier and shipped helpers
+        run: python3 tools/build_helper.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: core-helper
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            build/helpers/
+            build/tsks-helper
             build/helper-toolchain.json
-            build/core-fixtures/
   smoke:
     # Each core runs on a native ARM runner. A runner without 32-bit ARM
     # execution emulates only the 32-bit core.
     name: Core smoke test ${{ matrix.arch }}
-    needs: build
+    needs: [build-core, build-helper]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     strategy:
@@ -128,8 +155,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: core-build
+          name: core-helper
           path: build
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: core-build-*
+          path: build/parts
+      # The architectures' builds must share one metadata and lock.
+      - name: Combine the core builds
+        run: python3 tools/combine_core_builds.py build/parts build
       - id: aarch32
         name: Check native 32-bit ARM execution
         if: matrix.arch == 'arm'
@@ -172,7 +206,7 @@ jobs:
     if: needs.check.outputs.needed == 'true'
     uses: ./.github/workflows/test.yml
   publish:
-    needs: [check, build, smoke, helper, plugin]
+    needs: [check, build-core, build-helper, smoke, helper, plugin]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -183,8 +217,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: core-build
+          name: core-helper
           path: build
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: core-build-*
+          path: build/parts
+      # The architectures' builds must share one metadata and lock.
+      - name: Combine the core builds
+        run: python3 tools/combine_core_builds.py build/parts build
       - name: Sign verified artifacts
         env:
           TSKS_SIGNING_KEY: ${{ secrets.TSKS_SIGNING_KEY }}

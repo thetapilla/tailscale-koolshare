@@ -33,8 +33,8 @@ func run(a []string) error {
 		return errors.New("command required")
 	}
 	switch a[0] {
-	case "routes-plan":
-		return runRoutesPlan(a)
+	case "apply-prefs":
+		return runApplyPrefs(a)
 	case "appc-prime":
 		if len(a) != 2 {
 			return errors.New("appc-prime SOCKET")
@@ -124,29 +124,21 @@ func run(a []string) error {
 		if e = json.Unmarshal(b, &v); e != nil {
 			return e
 		}
-		for _, k := range strings.Split(a[2], ".") {
-			switch x := v.(type) {
-			case map[string]any:
-				var ok bool
-				v, ok = x[k]
-				if !ok {
-					return errors.New("field missing")
-				}
-			case []any:
-				i, e := strconv.Atoi(k)
-				if e != nil || i < 0 || i >= len(x) {
-					return errors.New("index missing")
-				}
-				v = x[i]
-			default:
-				return errors.New("field missing")
-			}
+		if v, e = jsonField(v, a[2]); e != nil {
+			return e
 		}
 		if s, ok := v.(string); ok {
 			fmt.Println(s)
 			return nil
 		}
 		return emit(v)
+	case "json-vars":
+		out, e := jsonVars(a[1:])
+		if e != nil {
+			return e
+		}
+		_, e = io.WriteString(os.Stdout, out)
+		return e
 	case "timeout":
 		if len(a) < 3 {
 			return errors.New("timeout SECONDS COMMAND...")
@@ -155,7 +147,9 @@ func run(a []string) error {
 		if e != nil || n < 1 || n > 1800 {
 			return errors.New("invalid deadline")
 		}
-		return deadlineCommand(time.Duration(n)*time.Second, a[2:], nil, os.Stdout, os.Stderr)
+		// The wrapped command gets this process's standard input, so a
+		// bounded iptables-restore can read its rules from it.
+		return deadlineCommandInput(time.Duration(n)*time.Second, a[2:], nil, os.Stdin, os.Stdout, os.Stderr)
 	case "version":
 		if len(a) != 2 {
 			return errors.New("version BINARY")
@@ -171,10 +165,9 @@ func run(a []string) error {
 		fmt.Println(fields[0])
 		return nil
 	case "status":
-		if len(a) != 2 {
-			return errors.New("status SOCKET")
-		}
-		return emit(readStatus(a[1]))
+		return runStatus(a[1:])
+	case "netcheck":
+		return runNetcheck(a)
 	case "connect":
 		if len(a) != 2 {
 			return errors.New("connect SOCKET")
@@ -228,23 +221,31 @@ func run(a []string) error {
 		fmt.Println(n)
 		return nil
 	case "udp-free":
-		if len(a) != 2 {
-			return errors.New("udp-free PORT")
+		// One line per port, in order. A start of the service checks the
+		// direct and the relay port with one helper start.
+		if len(a) != 2 && len(a) != 3 {
+			return errors.New("udp-free PORT [PORT]")
 		}
-		port, e := udpPort(a[1])
-		if e != nil {
-			return e
+		var out strings.Builder
+		for _, value := range a[1:] {
+			port, e := udpPort(value)
+			if e != nil {
+				return e
+			}
+			taken, e := udpPortTaken(port)
+			if e != nil {
+				return e
+			}
+			if len(taken) == 0 {
+				out.WriteString("free\n")
+			} else {
+				out.WriteString("busy ")
+				out.WriteString(strings.Join(taken, " "))
+				out.WriteString("\n")
+			}
 		}
-		taken, e := udpPortTaken(port)
-		if e != nil {
-			return e
-		}
-		if len(taken) == 0 {
-			fmt.Println("free")
-		} else {
-			fmt.Println("busy " + strings.Join(taken, " "))
-		}
-		return nil
+		_, e := io.WriteString(os.Stdout, out.String())
+		return e
 	case "cidr":
 		if len(a) != 3 {
 			return errors.New("cidr IP NETMASK")
@@ -259,7 +260,14 @@ func run(a []string) error {
 	return errors.New("unknown command")
 }
 func deadlineCommand(d time.Duration, args, env []string, out, errOut io.Writer) error {
+	return deadlineCommandInput(d, args, env, nil, out, errOut)
+}
+
+// deadlineCommandInput is deadlineCommand with the child's standard input:
+// nil gives it /dev/null, an *os.File is passed on as the descriptor itself.
+func deadlineCommandInput(d time.Duration, args, env []string, in io.Reader, out, errOut io.Writer) error {
 	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Stdin = in
 	cmd.Stdout = out
 	cmd.Stderr = errOut
 	cmd.Env = env
