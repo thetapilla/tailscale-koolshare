@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -594,6 +595,20 @@ func TestStatusStaysSmallWhateverItHolds(t *testing.T) {
 				t.Errorf("a status of %d bytes", n)
 			}
 		})
+	}
+}
+
+// What a list adds counts as it is sent: JSON inside a JSON string, where a
+// quote takes four bytes.
+func TestAListIsCutByWhatItAddsToTheReply(t *testing.T) {
+	list := slices.Repeat([]string{strings.Repeat(`"\`, 40)}, 1000)
+	b, _ := json.Marshal(fit(list))
+	n := len(b) + bytes.Count(b, []byte{'"'}) + bytes.Count(b, []byte{'\\'})
+	if n > maxList+2 || n < maxList*9/10 {
+		t.Errorf("%d bytes of at most %d", n, maxList)
+	}
+	if short := []string{"a", "b"}; !reflect.DeepEqual(fit(short), short) {
+		t.Error("a short list was cut")
 	}
 }
 
