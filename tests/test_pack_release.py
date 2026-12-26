@@ -58,6 +58,7 @@ class ReleasePublicationTests(unittest.TestCase):
             "request": mock.patch.object(publish_core, "request", side_effect=self.download),
             "gh": mock.patch.object(publish_core, "gh", side_effect=self.github),
             "env": mock.patch.dict("os.environ", {"GITHUB_SHA": "a" * 40}),
+            "recipe": mock.patch.dict(publish_core.RECIPE, build="r1"),
         }
         for name, patch in patches.items():
             setattr(self, name + "_mock", patch.start())
@@ -300,22 +301,31 @@ class ReleasePublicationTests(unittest.TestCase):
             publish_core.verify_manifest(b"x" * 65537)
         self.verified_mock.assert_not_called()
 
+    def test_a_core_of_another_build_is_not_published_with_this_recipe_s_notes(self):
+        with mock.patch.dict(publish_core.RECIPE, build="r2"), self.assertRaisesRegex(ValueError, "built as r1, but the recipe is r2"):
+            publish_core.main()
+        self.gh_mock.assert_not_called()
+
     def test_published_notes_describe_each_recipe_source_edit(self):
         publish_core.main()
         create = self.gh_mock.call_args_list[0].args
         notes = Path(create[create.index("--notes-file") + 1]).read_text()
         self.assertTrue(publish_core.RECIPE["source_edits"])
-        for edit in publish_core.RECIPE["source_edits"]:
-            self.assertIn("- " + edit["note"] + "\n", notes)
+        for note in publish_core.RECIPE["notes"] + [edit["note"] for edit in publish_core.RECIPE["source_edits"]]:
+            self.assertIn("- " + note + "\n", notes)
 
 
 class CoreReleaseNotesTests(unittest.TestCase):
     desc = {"version": "1.104.7", "build": "r3", "source_commit": "a" * 40}
     build_line = "- 基于 Tailscale 1.104.7 构建 ARM32 和 ARM64 精简合并核心，构建编号为 `r3`。\n"
 
-    def notes(self, edits):
-        with mock.patch.dict(publish_core.RECIPE, source_edits=edits):
+    def notes(self, edits, notes=()):
+        with mock.patch.dict(publish_core.RECIPE, source_edits=edits, notes=list(notes)):
             return publish_core.core_release_notes(self.desc)
+
+    def test_recipe_notes_follow_the_build_line_and_precede_source_edits(self):
+        edits = [{"path": "a.go", "old": "a\n", "new": "b\n", "note": "源码改动。"}]
+        self.assertIn(self.build_line + "- 去掉了用不到的功能。\n- 源码改动。\n", self.notes(edits, ["去掉了用不到的功能。"]))
 
     def test_each_source_edit_is_listed_after_the_build_line(self):
         edits = [{"path": "a.go", "old": "a\n", "new": "b\n", "note": "第一处改动。"},

@@ -164,9 +164,15 @@ if [ "$mode" = update ]; then
 fi
 # Seed the old running core with a real persisted Apply=true. This reproduces
 # the tailnet default adopted by older plugin versions before the transaction.
-ts_cli set --auto-update=true --update-check=true
+# A previous core built without the updater refuses it: nothing to migrate then.
+seeded=true
+if ! ts_cli set --auto-update=true --update-check=true >"$RUN/seed.log" 2>&1; then
+    grep -Fq 'Auto-update support is disabled in this build' "$RUN/seed.log" || { cat "$RUN/seed.log"; fail 'could not seed the previous core'; }
+    [ "$mode" = update ] || fail 'the legacy case needs a previous core with an updater'
+    seeded=false
+fi
 ts_cli debug prefs >"$RUN/before-prefs.json"
-[ "$(ts_get "$RUN/before-prefs.json" AutoUpdate.Apply)" = true ] || fail 'migration fixture did not retain Apply=true'
+[ "$(ts_get "$RUN/before-prefs.json" AutoUpdate.Apply)" = "$seeded" ] || fail 'migration fixture holds another Apply value'
 if [ "$mode" = update ]; then
     [ "$(ts_get "$RUN/before-prefs.json" CorpDNS)" = false ] || fail 'DNS negative control did not differ from the configured setting'
 fi

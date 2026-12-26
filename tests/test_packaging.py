@@ -72,8 +72,15 @@ class PackagingTests(unittest.TestCase):
     def open(self, platform):
         return tarfile.open(self.out / f"tailscaleks_3.0.0_{platform}.tar.gz")
 
-    def test_core_keeps_app_connector_and_peerapi_dns_support(self):
-        self.assertTrue({"ts_omit_appconnectors", "ts_omit_dns"}.isdisjoint(RECIPE["tags"]))
+    def test_core_keeps_every_feature_the_plugin_relies_on(self):
+        features = ("advertiseroutes advertiseexitnode appconnectors relayserver useroutes useexitnode dns "  # the page's settings
+                    "ipnbus health debug captiveportal portmapper "  # the status, its messages and the network check
+                    "iptables osrouter unixsocketidentity "  # what the core sets up on the router
+                    "nattraversal udptransport peerapiclient peerapiserver c2n bakedroots cachenetmap routecheck "  # connections
+                    "netstack logtail tailnetlock "  # MagicDNS's address and PeerAPI, the log's filter, signature checks
+                    "serve acme").split()  # kept for people who use them from the command line
+        self.assertEqual({"ts_omit_" + name for name in features} & set(RECIPE["tags"]), set())
+        self.assertEqual(len(RECIPE["tags"]), len(set(RECIPE["tags"])))
 
     def test_core_holds_up_to_256_packets_per_derp_region(self):
         # Upstream queues 32 packets per DERP region and drops the oldest when

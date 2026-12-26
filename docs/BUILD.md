@@ -10,7 +10,7 @@
 | --- | --- |
 | [VERSION](../VERSION) | 插件版本。 |
 | [tools/bundled_core.json](../tools/bundled_core.json) | 安装包预装的核心版本和构建号，与插件版本分开指定。只能填已发布并签名的不可变核心 Release；每次发布插件新版本前，改为当时最新的核心 Release。 |
-| [tools/core_recipe.json](../tools/core_recipe.json) | 核心构建配方：基线源码校验值、UPX 版本及校验值、容器镜像摘要、功能标签、对官方源码的改动、压缩参数和核心大小上限。`initial_version` 是源码构建的默认基线，不决定插件预装哪个版本。 |
+| [tools/core_recipe.json](../tools/core_recipe.json) | 核心构建配方：基线源码校验值、UPX 版本及校验值、容器镜像摘要、功能标签、给用户看的说明、对官方源码的改动、压缩参数和核心大小上限。`initial_version` 是源码构建的默认基线，不决定插件预装哪个版本。 |
 | [tools/helper_recipe.json](../tools/helper_recipe.json) | 辅助程序的工具链配方。辅助程序按自身的 `go.mod` 和这份配方选择工具链，使用独立的缓存目录和依赖锁。 |
 
 ## 构建插件安装包
@@ -134,6 +134,8 @@ python3 tools/release_core.py --key .secrets/release.key
 修改同一上游版本的核心构建配方时，要增加配方中的 `build` 编号，生成新的核心 Release。新上游版本要求更高的 Go 时，由依赖解析阶段自动选择并锁定；双架构运行、UPX 完整性和 12 MiB 大小检查仍须全部通过才发布。编译器升级涉及最低内核或运行环境的变化时，还要核对目标固件的兼容性。
 
 配方的 `source_edits` 列出对官方源码的改动，每项写明文件路径、原文、新文本和一句给用户看的说明。构建在校验并解包源码归档之后、准备工具链和编译之前逐项替换。路径必须指向源码目录里的普通文件，原文必须在文件里恰好出现一次，否则构建失败，不会发布任何东西。上游新版本改了相关代码、构建因此失败时，按新的源码修改这一项。改动计入配方哈希，并完整写进 `build-metadata.json`；核心 Release 的说明会逐条列出这些改动。
+
+配方的 `tags` 是编译标签，`ts_omit_<功能>` 去掉对应的功能；上游支持的功能名见官方源码的 `feature/featuretags/featuretags.go`。增加标签前，先确认插件用不到这个功能，并在两种架构上跑完核心冒烟测试；插件依赖的功能列在 `tests/test_packaging.py`，误删会让测试失败。上游改名或删除某个标签时，构建不会报错，只是对应的功能又编译进来。`notes` 是写给用户看的说明，每条一句，会列在核心 Release 的说明里。
 
 维护者手动发布核心：
 

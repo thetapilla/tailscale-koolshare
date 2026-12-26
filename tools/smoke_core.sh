@@ -192,15 +192,23 @@ printf 'PASS: real bare up negative control reproduces preference replacement\n'
 stop
 
 migration() {
-    name=$1 omitted=$2
+    name=$1 stored=$2
     mkdir -p "$BASE/$name"
     /fixture/mkstate "$BASE/$name/tailscaled.state" true
+    "$HELPER" json-get "$BASE/$name/tailscaled.state" profile-a1b2 | base64 -d | tr -d ' \t\n' | grep -q '"AutoUpdate":{[^}]*"Apply":true' ||
+        fail 'synthetic identity was not stored with Apply=true'
     start "$name"
-    [ "$(get AutoUpdate.Apply)" = true ] || fail 'synthetic identity did not retain Apply=true'
+    # From r4 on no updater is linked at all: the core clears the stored
+    # Apply=true while it loads the identity. An older one keeps it.
+    applied=$(get AutoUpdate.Apply)
+    [ "$applied" = "$stored" ] || fail "stored Apply=true reads as $applied instead of $stored"
     key_before=$("$HELPER" json-get "$STATE" _machinekey)
-    if [ "$omitted" = 1 ]; then
+    # Negative control: with the setting kept but no update command, as in r2
+    # and r3, the core refuses every edit that does not clear it.
+    if [ "$applied" = true ] && ! "$CLI" update --help >/dev/null 2>&1; then
         if "$CLI" --socket="$SOCKET" set --accept-routes=true >"$CASE/old-set.log" 2>&1; then fail 'unsafe migration negative control unexpectedly succeeded'; fi
-        grep -Fq 'Auto-update support is disabled in this build' "$CASE/old-set.log"
+        grep -Fq 'Auto-update support is disabled in this build' "$CASE/old-set.log" || fail 'the core refused an edit for another reason'
+        printf 'PASS: %s refuses other edits while its stored Apply=true remains\n' "$name"
     fi
     # Exactly one production-style edit fixes Apply and applies the configured
     # DNS choice, including identities which previously enabled CorpDNS.
@@ -216,12 +224,13 @@ migration() {
     printf 'PASS: %s synthetic logged-in Apply=true migration via one managed edit\n' "$name"
     stop
 }
-migration candidate "$OMIT_UPDATE"
+migration candidate null
 if [ -f /reference/manifest.json ]; then
     "$HELPER" verify /reference/manifest.json /release.pub "$3" >"$BASE/reference.json"
     url=$("$HELPER" json-get "$BASE/reference.json" url)
     "$HELPER" extract "/reference/${url##*/}" "$BASE/reference.json" "$BASE/reference"
     BIN=$BASE/reference/tailscale.combined
-    migration reference 0
+    case $("$HELPER" json-get "$BASE/reference.json" build) in r[123]) stored=true;; *) stored=null;; esac
+    migration reference "$stored"
 fi
 printf 'PASS: actual core LocalAPI and migration smoke complete: %s\n' "$EXPECTED"

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "build": "r3",
+  "build": "r4",
   "initial_version": "1.102.4",
   "initial_source_commit": "bbcd7d1fc2054b9189ebc1531acf74bd880ca0c8",
   "initial_source_sha256": "25f288531e849498b8dae2adb0f0c4ac12e6a3285338f63cfc789ab5c7fe4843",
@@ -11,7 +11,15 @@
     "amd64": "ddc2654063fe4dc80d95b420788494e4db078ebb01a650692d623b5a9906e61e",
     "arm64": "100310f74eb6f67694d1d0377f1c729b6a49238ce8c4de21ea2e7d3406186f8b"
   },
-  "tags": ["ts_omit_aws", "ts_omit_bird", "ts_omit_tap", "ts_omit_kube", "ts_omit_completion", "ts_include_cli", "ts_omit_systray", "ts_omit_tpm", "ts_omit_debugeventbus", "ts_omit_syspolicy", "ts_omit_capture", "ts_omit_ssh", "ts_omit_taildrop", "ts_omit_clientupdate"],
+  "tags": ["ts_omit_aws", "ts_omit_bird", "ts_omit_tap", "ts_omit_kube", "ts_omit_completion", "ts_include_cli", "ts_omit_systray", "ts_omit_tpm", "ts_omit_debugeventbus", "ts_omit_syspolicy", "ts_omit_capture", "ts_omit_ssh", "ts_omit_taildrop", "ts_omit_clientupdate",
+           "ts_omit_identityfederation", "ts_omit_drive", "ts_omit_flashappliance", "ts_omit_webclient", "ts_omit_dbus", "ts_omit_networkmanager",
+           "ts_omit_resolved", "ts_omit_netlog", "ts_omit_qrcodes", "ts_omit_clientmetrics", "ts_omit_usermetrics", "ts_omit_runtimemetrics",
+           "ts_omit_outboundproxy", "ts_omit_portlist", "ts_omit_doctor", "ts_omit_gro", "ts_omit_listenrawdisco", "ts_omit_hujsonconf", "ts_omit_posture",
+           "ts_omit_connreject", "ts_omit_synology", "ts_omit_cloud", "ts_omit_debugportmapper", "ts_omit_oauthkey", "ts_omit_linkspeed", "ts_omit_tundevstats",
+           "ts_omit_webbrowser", "ts_omit_remoteconfig", "ts_omit_colorable", "ts_omit_cliconndiag", "ts_omit_completion_scripts", "ts_omit_sdnotify",
+           "ts_omit_syslog", "ts_omit_desktop_sessions", "ts_omit_serviceclientprefs", "ts_omit_favorites", "ts_omit_useproxy", "ts_omit_androidbin",
+           "ts_omit_androiddns"],
+  "notes": ["从 r4 起，再去掉 39 项路由器用不到的功能，例如网盘共享（Taildrive）、网页客户端、网络流日志，以及桌面系统、群晖和云主机的专用支持。核心占用的存储少约 1.2 MB，内存少约 7 MB；插件的功能和速度不变。"],
   "source_edits": [
     {
       "path": "wgengine/magicsock/derp.go",

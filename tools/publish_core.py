@@ -27,11 +27,12 @@ def core_release_notes(desc):
     updater = "ts_omit_clientupdate" in RECIPE["tags"]
     update_note = ("- 核心更新统一通过插件的签名通道进行，内置自动更新和 `tailscale update` 已禁用。\n" if updater else "")
     compatibility = ("请先安装插件 **3.1.0 或更新版本**，以迁移已有的自动更新偏好。\n\n" if updater else "")
+    notes = "".join(f"- {note}\n" for note in RECIPE["notes"])
     edits = "".join(f"- {edit['note']}\n" for edit in RECIPE["source_edits"])
     edit_source = "，构建信息里记录了对源码的改动" if edits else ""
     return (f"## 更新内容\n\n"
             f"- 基于 Tailscale {version} 构建 ARM32 和 ARM64 精简合并核心，构建编号为 `{build}`。\n"
-            + edits + update_note +
+            + notes + edits + update_note +
             "- 上游变更见 [Tailscale 更新日志](https://tailscale.com/changelog)。\n\n"
             "## 使用方式\n\n"
             + compatibility +
@@ -196,6 +197,9 @@ def main(release_only=False):
     if release is not None:
         envelope = existing_manifest(release, tag, descriptors)
     else:
+        # The notes describe the recipe in this checkout, not the core.
+        if desc["build"] != RECIPE["build"]:
+            raise ValueError(f'the core was built as {desc["build"]}, but the recipe is {RECIPE["build"]}')
         check_companions(out, descriptors)
         assets = [str(out / f'tailscale-core_{desc["version"]}_{desc["build"]}_{arch}.tar.gz') for arch in ARCHES]
         assets += [str(out / name) for name in ("manifest.json", "SHA256SUMS", "build-metadata.json")]

@@ -502,6 +502,11 @@ https://github.com/thetapilla/tailscale-koolshare/releases/download/core-v<VERSI
 
 从 r3 起，配方把 `wgengine/magicsock/derp.go` 里的 `derpWriteQueueDepth` 从 32 改为 256：tailscaled 往每个 DERP 区域发包的队列最多放 256 个包，满了照旧丢掉最旧的包。
 
+从 r4 起，配方另外加了 39 个 `ts_omit_*` 标签，去掉路由器用不到的功能。插件依赖的功能不能去掉：`tests/test_packaging.py` 列出了这些功能，例如 `netstack`（MagicDNS 的 100.100.100.100 和 PeerAPI）、`logtail`（日志写到标准错误之前的过滤）、`tailnetlock`（缺了它，核心不再验证 Tailnet Lock 签名）、`ipnbus`（健康信息）和 `debug`。
+
+- r4 不含网络流日志功能（`netlog`）。Tailnet 开启网络流日志时，核心仍然要求上传日志才让连接，见[日志上传](#日志上传)，但这台路由器的流量不会记录进去。
+- r4 不再链接任何更新程序的代码，读取身份时会自行清除以前保存的 `AutoUpdate.Apply=true`；r3 及更早的核心保留这个值，由插件启动时的设置改掉。两种情况下，插件设置之后都是 `false`。
+
 ## 下载镜像
 
 | 术语 | 含义 |
