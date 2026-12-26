@@ -243,7 +243,8 @@ jobs:
         run: python3 tools/publish_core.py
   mirror:
     # Copies the signed stable feed and its archives to the download mirror
-    # after a publish. A manual run repairs the mirror without a new release.
+    # after a publish, then removes the archives of older cores. A manual run
+    # repairs the mirror without a new release.
     needs: [check, publish]
     if: ${{ !cancelled() && needs.check.result == 'success' && (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.publish.result == 'skipped')) }}
     runs-on: ubuntu-24.04

@@ -14,9 +14,7 @@ class FakeBucket:
     def __init__(self, objects=None):
         self.objects = dict(objects or {})
         self.puts = []
-
-    def size(self, key):
-        return len(self.objects[key]) if key in self.objects else None
+        self.log = []  # every change, in order
 
     def get(self, key):
         return self.objects.get(key)
@@ -24,6 +22,14 @@ class FakeBucket:
     def put(self, key, data, cache_control, content_type):
         self.objects[key] = data
         self.puts.append((key, cache_control, content_type))
+        self.log.append("put " + key)
+
+    def keys(self):
+        return sorted(self.objects)
+
+    def delete(self, key):
+        del self.objects[key]
+        self.log.append("delete " + key)
 
 
 class MirrorTests(unittest.TestCase):
@@ -48,7 +54,7 @@ class MirrorTests(unittest.TestCase):
     def test_archives_are_uploaded_before_the_feed_that_names_them(self):
         bucket = FakeBucket()
         uploaded = self.run_mirror(bucket)
-        self.assertEqual(uploaded, [self.keys["arm"], self.keys["arm64"], "core-stable/manifest.json"])
+        self.assertEqual(uploaded, ([self.keys["arm"], self.keys["arm64"], "core-stable/manifest.json"], []))
         self.assertEqual(bucket.puts, [(self.keys["arm"], mirror_core.IMMUTABLE, "application/gzip"),
                                        (self.keys["arm64"], mirror_core.IMMUTABLE, "application/gzip"),
                                        ("core-stable/manifest.json", "no-cache", "application/json")])
@@ -60,7 +66,7 @@ class MirrorTests(unittest.TestCase):
         self.run_mirror(bucket)
         bucket.puts.clear()
         self.fetched.clear()
-        self.assertEqual(self.run_mirror(bucket), [])
+        self.assertEqual(self.run_mirror(bucket), ([], []))
         self.assertEqual(bucket.puts, [])
         self.assertEqual(self.fetched, [mirror_core.STABLE_URL])
 
@@ -70,7 +76,78 @@ class MirrorTests(unittest.TestCase):
         del bucket.objects[self.keys["arm"]]
         bucket.objects["core-stable/manifest.json"] = b"older feed"
         bucket.puts.clear()
-        self.assertEqual(self.run_mirror(bucket), [self.keys["arm"], "core-stable/manifest.json"])
+        self.assertEqual(self.run_mirror(bucket), ([self.keys["arm"], "core-stable/manifest.json"], []))
+
+    def test_a_damaged_archive_of_the_right_size_is_replaced(self):
+        # Once the older cores are gone nothing else is left to download.
+        bucket = FakeBucket()
+        self.run_mirror(bucket)
+        good = bucket.objects[self.keys["arm"]]
+        bucket.objects[self.keys["arm"]] = b"!" + good[1:]
+        self.assertEqual(self.run_mirror(bucket), ([self.keys["arm"]], []))
+        self.assertEqual(bucket.objects[self.keys["arm"]], good)
+
+    def archive(self, version, build, arch="arm"):
+        return f"core-v{version}-{build}/tailscale-core_{version}_{build}_{arch}.tar.gz"
+
+    def test_an_archive_that_did_not_arrive_whole_removes_nothing(self):
+        old = self.archive("1.104.5", "r2")
+        bucket = FakeBucket({old: b"old", "core-stable/manifest.json": b"older feed"})
+        put = bucket.put
+        with mock.patch.object(bucket, "put", side_effect=lambda key, data, *rest: put(key, data[:-1], *rest)), \
+                self.assertRaisesRegex(ValueError, "does not hold what was uploaded"):
+            self.run_mirror(bucket)
+        self.assertEqual((bucket.objects[old], bucket.objects["core-stable/manifest.json"]), (b"old", b"older feed"))
+
+    def test_a_feed_that_names_the_wrong_size_changes_nothing(self):
+        # Routers check the size as well: they would refuse the archive.
+        bucket = FakeBucket()
+        self.run_mirror(bucket)
+        old = self.archive("1.104.5", "r2")
+        bucket.objects.update({old: b"old", "core-stable/manifest.json": b"older feed"})
+        self.descriptors["arm"]["size"] += 1
+        with self.assertRaisesRegex(ValueError, "differs from the signed feed"):
+            self.run_mirror(bucket)
+        self.assertEqual((bucket.objects[old], bucket.objects["core-stable/manifest.json"]), (b"old", b"older feed"))
+
+    def test_older_cores_are_removed_only_after_the_new_feed_is_in_place(self):
+        old = [self.archive(version, build, arch) for version, build in (("1.104.6", "r1"), ("1.104.5", "r12"), ("1.98.10", "r2"))  # stable versions are even
+               for arch in ("arm", "arm64")]
+        bucket = FakeBucket({**{key: b"old" for key in old}, "core-stable/manifest.json": b"older feed"})
+        uploaded, removed = self.run_mirror(bucket)
+        self.assertEqual(uploaded, [self.keys["arm"], self.keys["arm64"], "core-stable/manifest.json"])
+        self.assertEqual(sorted(removed), sorted(old))
+        self.assertEqual(bucket.log[:3], ["put " + key for key in uploaded])
+        self.assertEqual(bucket.log[3:], ["delete " + key for key in removed])
+        self.assertEqual(sorted(bucket.objects), sorted([*self.keys.values(), "core-stable/manifest.json"]))
+
+    def test_only_archives_of_an_older_core_are_removed(self):
+        keep = [self.archive("1.104.6", "r3"), self.archive("1.104.10", "r1", "arm64"), self.archive("1.106.0", "r1"),
+                "core-v1.104.5-r2/build-metadata.json", "core-v1.104.5-r2/tailscale-core_1.104.4_r2_arm.tar.gz",
+                "core-v1.104.5-r2/tailscale-core_1.104.5_r2_mips.tar.gz", "core-v1.104.5-r2/tailscale-core_1.104.5_r2_arm.tar.gz.bak",
+                "backup/" + self.archive("1.104.5", "r2"), "core-stable/manifest.json.old", "index.html",
+                *(self.archive("1.104.5", build) for build in ("r0", "r02", "r1000000")),  # no published build is named so
+                self.archive("1.103.1", "r2"), self.archive("1.104.５", "r2")]  # nor a development version, nor other digits
+        bucket = FakeBucket({**{key: b"kept" for key in keep}, self.archive("1.104.5", "r2"): b"old"})
+        self.assertEqual(self.run_mirror(bucket)[1], [self.archive("1.104.5", "r2")])
+        self.assertEqual(sorted(bucket.objects), sorted([*keep, *self.keys.values(), "core-stable/manifest.json"]))
+
+    def test_a_feed_that_did_not_change_over_keeps_every_archive(self):
+        old = self.archive("1.104.5", "r2")
+        bucket = FakeBucket({old: b"old", "core-stable/manifest.json": b"older feed"})
+        get = bucket.get
+        with mock.patch.object(bucket, "get", side_effect=lambda key: b"older feed" if key == "core-stable/manifest.json" else get(key)), \
+                self.assertRaisesRegex(ValueError, "still serves another feed"):
+            self.run_mirror(bucket)
+        self.assertIn(old, bucket.objects)
+
+    def test_a_failed_removal_fails_the_run_and_the_next_one_finishes(self):
+        old = [self.archive("1.104.5", "r2", arch) for arch in ("arm", "arm64")]
+        bucket = FakeBucket({key: b"old" for key in old})
+        with mock.patch.object(bucket, "delete", side_effect=OSError("denied")), self.assertRaisesRegex(OSError, "denied"):
+            self.run_mirror(bucket)
+        self.assertEqual(bucket.objects["core-stable/manifest.json"], self.feed)
+        self.assertEqual(self.run_mirror(bucket), ([], old))
 
     def test_archive_that_differs_from_the_signed_feed_stops_before_any_feed_upload(self):
         for change in ("content", "size"):
@@ -117,6 +194,37 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(value, "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, "
                                 "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, "
                                 "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+
+    def test_request_signature_covers_the_query(self):
+        # "GET Bucket Lifecycle" and "Get Bucket (List Objects)" from the same documentation.
+        for query, expected in (((("lifecycle", ""),), "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"),
+                                ((("prefix", "J"), ("max-keys", "2")), "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")):
+            value = mirror_core.signature("GET", "examplebucket.s3.amazonaws.com", "/", {}, mirror_core.EMPTY, "us-east-1", "AKIAIOSFODNN7EXAMPLE",
+                                          "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "20130524T000000Z", query)
+            self.assertEqual(value.rpartition("Signature=")[2], expected)
+
+    def test_listing_follows_every_page_and_deletes_by_exact_key(self):
+        page = '<?xml version="1.0"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">%s<IsTruncated>%s</IsTruncated>%s</ListBucketResult>'
+        answers = [page % ("<Contents><Key>a/1</Key></Contents><Contents><Key>b &amp; c</Key></Contents>", "true", "<NextContinuationToken>t/1+=</NextContinuationToken>"),
+                   page % ("<Contents><Key>d</Key></Contents>", "false", ""), ""]
+        calls = []
+
+        def answer(request, timeout):
+            calls.append((request.get_method(), request.full_url))
+            return io.BytesIO(answers[len(calls) - 1].encode())
+
+        bucket = mirror_core.Bucket("account", "id", "secret")
+        with mock.patch.object(mirror_core.urllib.request, "urlopen", side_effect=answer):
+            self.assertEqual(bucket.keys(), ["a/1", "b & c", "d"])
+            bucket.delete("a/1")
+        base = "https://account.r2.cloudflarestorage.com/tailscale-core"
+        self.assertEqual(calls, [("GET", base + "?list-type=2"), ("GET", base + "?continuation-token=t%2F1%2B%3D&list-type=2"), ("DELETE", base + "/a/1")])
+
+    def test_a_listing_that_cannot_continue_is_an_error(self):
+        broken = b"<ListBucketResult><Contents><Key>a</Key></Contents><IsTruncated>true</IsTruncated></ListBucketResult>"
+        with mock.patch.object(mirror_core.urllib.request, "urlopen", side_effect=lambda *a, **k: io.BytesIO(broken)), \
+                self.assertRaisesRegex(ValueError, "listing"):
+            mirror_core.Bucket("account", "id", "secret").keys()
 
 
 if __name__ == "__main__":

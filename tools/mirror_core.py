@@ -5,14 +5,20 @@ The mirror is a fallback for routers that cannot reach GitHub. It is not
 trusted: routers verify the feed signature and archive hashes themselves. This
 tool still uploads only what the signed feed describes, archives first, so the
 mirrored feed never names a file the mirror does not hold.
+
+Routers read the feed before every download, so only the core it names is ever
+asked for. Archives of older cores are removed once that feed is in place; they
+stay available from their GitHub releases.
 """
 import datetime
 import hashlib
 import hmac
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree
 
 from build_core import request
 from publish_core import MAX_MANIFEST, REPO, STABLE_URL, verify_manifest
@@ -21,14 +27,27 @@ BUCKET = "tailscale-core"
 RELEASES = f"https://github.com/{REPO}/releases/download/"
 IMMUTABLE = "public, max-age=31536000, immutable"
 EMPTY = hashlib.sha256(b"").hexdigest()
+ARCHIVE = re.compile(r"core-v([0-9]+)\.([0-9]*[02468])\.([0-9]+)-r([1-9][0-9]{0,5})/tailscale-core_\1\.\2\.\3_r\4_(?:arm|arm64)\.tar\.gz")
 
 
-def signature(method, host, path, headers, payload_hash, region, key_id, secret, stamp):
+def core_of(key):
+    """Return a core archive's (major, minor, patch, build), or None for any
+    other object. Only stable versions, with an even minor, are published."""
+    match = ARCHIVE.fullmatch(key)
+    return match and tuple(map(int, match.groups()))
+
+
+def encoded(query):
+    """Return a query string in the one form that is both sent and signed."""
+    return "&".join(sorted("=".join(urllib.request.quote(part, safe="-_.~") for part in pair) for pair in query))
+
+
+def signature(method, host, path, headers, payload_hash, region, key_id, secret, stamp, query=()):
     """Return the AWS Signature Version 4 Authorization header value."""
     signed = {name.lower(): " ".join(value.split()) for name, value in headers.items()}
     signed.update({"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": stamp})
     names = ";".join(sorted(signed))
-    canonical = "\n".join([method, urllib.request.quote(path, safe="/-_.~"), "",
+    canonical = "\n".join([method, urllib.request.quote(path, safe="/-_.~"), encoded(query),
                            "".join(f"{name}:{signed[name]}\n" for name in sorted(signed)), names, payload_hash])
     scope = f"{stamp[:8]}/{region}/s3/aws4_request"
     text = "\n".join(["AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()])
@@ -40,34 +59,25 @@ def signature(method, host, path, headers, payload_hash, region, key_id, secret,
 
 
 class Bucket:
-    """The three S3 operations the mirror needs, on one R2 bucket."""
+    """The S3 operations the mirror needs, on one R2 bucket."""
 
     def __init__(self, account, key_id, secret, token=None):
         self.host = f"{account}.r2.cloudflarestorage.com"
         self.key_id, self.secret, self.token = key_id, secret, token
 
-    def call(self, method, key, body=b"", headers=None):
+    def call(self, method, key, body=b"", headers=None, query=()):
         headers = dict(headers or {})
         if self.token:
             headers["x-amz-security-token"] = self.token
-        path = f"/{BUCKET}/{key}"
+        path = f"/{BUCKET}/{key}" if key else f"/{BUCKET}"
         payload_hash = hashlib.sha256(body).hexdigest() if body else EMPTY
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         headers["Authorization"] = signature(method, self.host, path, headers, payload_hash, "auto",
-                                             self.key_id, self.secret, stamp)
+                                             self.key_id, self.secret, stamp, query)
         headers.update({"x-amz-content-sha256": payload_hash, "x-amz-date": stamp})
-        call = urllib.request.Request(f"https://{self.host}{path}", data=body or None, method=method, headers=headers)
+        url = f"https://{self.host}{path}" + ("?" + encoded(query) if query else "")
+        call = urllib.request.Request(url, data=body or None, method=method, headers=headers)
         return urllib.request.urlopen(call, timeout=300)
-
-    def size(self, key):
-        try:
-            with self.call("HEAD", key) as response:
-                return int(response.headers["Content-Length"])
-        except urllib.error.HTTPError as error:
-            if error.code != 404:
-                raise
-            error.close()
-            return None
 
     def get(self, key):
         try:
@@ -82,6 +92,22 @@ class Bucket:
     def put(self, key, data, cache_control, content_type):
         self.call("PUT", key, data, {"Cache-Control": cache_control, "Content-Type": content_type}).close()
 
+    def keys(self):
+        """Return the name of every object; a listing arrives in pages."""
+        found, token = [], ""
+        while True:
+            with self.call("GET", "", query=[("list-type", "2")] + ([("continuation-token", token)] if token else [])) as response:
+                page = xml.etree.ElementTree.fromstring(response.read())
+            found += [name.text for name in page.iterfind("{*}Contents/{*}Key")]
+            if page.findtext("{*}IsTruncated") != "true":
+                return found
+            last, token = token, page.findtext("{*}NextContinuationToken")
+            if not token or token == last:
+                raise ValueError("the bucket listing does not say where it continues")
+
+    def delete(self, key):
+        self.call("DELETE", key).close()
+
 
 def download(url, limit):
     with request(url) as response:
@@ -91,29 +117,45 @@ def download(url, limit):
     return data
 
 
+def matches(data, artifact):
+    return data is not None and len(data) == artifact["size"] and hashlib.sha256(data).hexdigest() == artifact["sha256"]
+
+
 def mirror(bucket, fetch=download, verify=verify_manifest):
-    """Bring the bucket up to the signed stable feed; return the uploaded keys."""
+    """Bring the bucket to the signed stable feed's core alone; return the uploaded and the removed keys."""
     feed = fetch(STABLE_URL, MAX_MANIFEST)
-    uploaded = []
+    uploaded, cores = [], []
     for arch, artifact in sorted(verify(feed).items()):
         if not artifact["url"].startswith(RELEASES):
             raise ValueError("signed feed names a foreign download: " + arch)
         key = artifact["url"][len(RELEASES):]
-        # Archive names carry version and build, so an object of the signed
-        # size is the file this tool verified and uploaded earlier.
-        if bucket.size(key) == artifact["size"]:
+        cores.append(core_of(key))
+        if cores[-1] is None:
+            raise ValueError("signed feed names something other than a core archive: " + arch)
+        # Two archives are little to read back, before and after an upload, and
+        # once the older cores are removed a damaged one would leave routers
+        # without a mirror. They check the size as well as the hash.
+        if matches(bucket.get(key), artifact):
             continue
         data = fetch(artifact["url"], artifact["size"])
-        if len(data) != artifact["size"] or hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+        if not matches(data, artifact):
             raise ValueError("published archive differs from the signed feed: " + arch)
         bucket.put(key, data, IMMUTABLE, "application/gzip")
+        if not matches(bucket.get(key), artifact):
+            raise ValueError("the mirror does not hold what was uploaded; no archive was removed: " + arch)
         uploaded.append(key)
     key = STABLE_URL[len(RELEASES):]
     if bucket.get(key) != feed:
         # The feed is replaced in place; caches must ask again every time.
         bucket.put(key, feed, "no-cache", "application/json")
+        if bucket.get(key) != feed:
+            raise ValueError("the mirror still serves another feed; no archive was removed")
         uploaded.append(key)
-    return uploaded
+    # Only names this tool gives, and only of cores older than the feed's.
+    removed = [key for key in bucket.keys() if (core_of(key) or min(cores)) < min(cores)]
+    for key in removed:
+        bucket.delete(key)
+    return uploaded, removed
 
 
 def main():
@@ -122,8 +164,12 @@ def main():
     if not (account and key_id and secret):
         print("::notice::Mirror credentials are not configured; nothing was mirrored.")
         return 0
-    uploaded = mirror(Bucket(account, key_id, secret, os.environ.get("R2_SESSION_TOKEN")))
-    print("mirror is current" if not uploaded else "uploaded: " + ", ".join(uploaded))
+    uploaded, removed = mirror(Bucket(account, key_id, secret, os.environ.get("R2_SESSION_TOKEN")))
+    for action, keys in (("uploaded", uploaded), ("removed", removed)):
+        if keys:
+            print(action + ": " + ", ".join(keys))
+    if not uploaded and not removed:
+        print("mirror is current")
     return 0
 
 

@@ -120,9 +120,9 @@ python3 tools/release_core.py --key .secrets/release.key
 
 发布任务先验证本地签名，以及两个核心归档的大小、哈希和解包结构，并核对校验清单和构建信息说的是同样的核心，再创建带版本的草稿 Release 并上传资源。完整资源验证通过后发布；重新下载远端的核心归档，与签名描述符核对一致后，才更新 `core-stable/manifest.json`。
 
-稳定源更新后，`mirror` 任务把签名清单和它列出的两个归档复制到下载镜像（Cloudflare R2 存储桶 `tailscale-core`）：
+稳定源更新后，`mirror` 任务把签名清单和它列出的两个归档复制到下载镜像（Cloudflare R2 存储桶 `tailscale-core`），然后删除镜像上更旧的核心归档，镜像只留最新的核心：
 
-- 凭据从 `core-release` 环境的 `R2_ACCOUNT_ID`、`R2_ACCESS_KEY_ID` 和 `R2_SECRET_ACCESS_KEY` 读取，应当是只允许读写该存储桶对象的 R2 令牌。三项没有配齐时，任务给出提示并跳过，不影响发布。
+- 凭据从 `core-release` 环境的 `R2_ACCOUNT_ID`、`R2_ACCESS_KEY_ID` 和 `R2_SECRET_ACCESS_KEY` 读取，应当是只允许读写该存储桶对象的 R2 令牌（读写权限包含列出和删除对象）。三项没有配齐时，任务给出提示并跳过，不影响发布。
 - 镜像上传失败不会回滚已经完成的发布。修好后手动运行这个工作流即可补齐，不需要发布新核心。
 
 不可变规则：
