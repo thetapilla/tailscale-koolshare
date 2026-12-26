@@ -8,9 +8,10 @@
     var later = options.setTimeout || setTimeout, cancel = options.clearTimeout || clearTimeout;
     var storage = options.storage, ask = options.confirm || function () { return true; };
     var keys = ['tailscale_enable', 'tailscale_ipv4_enable', 'tailscale_ipv6_enable', 'tailscale_advertise_routes', 'tailscale_accept_routes', 'tailscale_exit_node', 'tailscale_watchdog_enable', 'tailscale_accept_dns', 'tailscale_custom_routes_enable', 'tailscale_app_connector', 'tailscale_accept_routes_lan', 'tailscale_app_connector_periodic', 'tailscale_proxy_compat', 'tailscale_relay_enable'];
-    // An unset key reads as the backend's default. The installer writes the
-    // other defaults; these are on, so an unset value must not read as off.
-    var defaults = { tailscale_accept_routes_lan: '1', tailscale_proxy_compat: '1' };
+    // The settings the backend takes for on when they are unset, see
+    // ts_config_read. Shown as off, applying anything else would turn them off.
+    var defaults = { tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_advertise_routes: '1', tailscale_accept_routes: '1',
+        tailscale_watchdog_enable: '1', tailscale_accept_routes_lan: '1', tailscale_proxy_compat: '1' };
     var draftPattern = /^[01]{14}$/;
     var buttons = ['apply_settings', 'core_check', 'core_update', 'core_rollback', 'core_cleanup', 'run_status', 'run_netcheck', 'run_diagnostics'];
     // Software-center httpdb accepts request IDs of at most eight digits.
@@ -367,7 +368,7 @@
         return addresses;
     }
     function renderConnector(data, changing) {
-        var appc = data.app_connector, message = '', domains, addresses;
+        var appc = data.app_connector, message = '', domains, addresses, total;
         if (data.enabled === false || (appc && appc.advertise === false)) { visible('app_connector_status', false); return; }
         if ((!appc || appc.advertise === null) && (changing || refreshingStatus)) { message = changing ? '等待操作完成' : '正在刷新状态…'; }
         else if (!appc || appc.error || appc.advertise !== true) { message = '无法读取应用连接器状态'; }
@@ -377,9 +378,11 @@
             domains = strings(appc.assigned_domains);
             if (!domains.length) { message = '后台没有给本机的标签分配应用，请检查管理控制台的 Apps 设置。'; }
             else {
+                // The status lists the addresses only when there are few.
                 addresses = learned(appc);
-                message = '已分配：' + domains.join('、') + '；已学习 ' + Math.max(addresses.length, Number(appc.learned_total) || 0) + ' 个地址' +
-                    (addresses.length && addresses.length <= 8 ? '：' + addresses.join('、') : '');
+                total = Math.max(addresses.length, Number(appc.learned_total) || 0);
+                message = '已分配：' + domains.join('、') + '；已学习 ' + total + ' 个地址' +
+                    (total && total <= 8 && addresses.length === total ? '：' + addresses.join('、') : '');
             }
         }
         text('app_connector_status', message);
@@ -697,6 +700,9 @@
             if (tab === 'watch' && lastStatus && lastStatus.enabled === false) {
                 devices = {}; deviceOrder = []; selected = '';
                 renderDevices('启用 Tailscale 后才能观测。');
+            } else if (tab === 'watch' && lastStatus && lastStatus.enabled !== true && clock() - watchRead > WATCH_GAP) {
+                forgetRates();
+                renderDevices('暂时读不到 Tailscale 是否启用，正在重试…');
             }
         } else if (watchDue === Infinity) {
             watchDue = 0;
@@ -907,6 +913,15 @@
     function pump() {
         var now = clock(), due, next = null;
         if (stopped || !started || inFlight) { return; }
+        // An operation that waited to be sent while the browser had put the
+        // page aside may no longer be wanted.
+        if (pending && now - pending.startedAt > SEND_WINDOW) {
+            pending = null;
+            busy = false;
+            taskState('操作没有提交', '离开页面时还没有发出。需要的话，请重新操作。');
+            refreshStatus();
+            controls();
+        }
         if (pending) { submit(pending); return; }
         if (job && !jobPaused && now - jobStarted >= JOB_WINDOW) {
             jobPaused = true;
@@ -1063,13 +1078,6 @@
     function resume() {
         if (!started || !stopped) { return; }
         stopped = false;
-        // An operation still waiting to be sent goes now, unless the page was
-        // away for so long that it may no longer be wanted.
-        if (pending && clock() - pending.startedAt > SEND_WINDOW) {
-            pending = null;
-            busy = false;
-            taskState('操作没有提交', '离开页面时还没有发出。需要的话，请重新操作。');
-        }
         statusGood = false;
         controls();
         statusDue = 0;

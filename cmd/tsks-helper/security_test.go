@@ -414,6 +414,35 @@ func TestDownloadFailuresAreNamedWithoutAddresses(t *testing.T) {
 	}
 }
 
+// What a server sent may hold addresses and credentials; Go quotes it.
+func TestDownloadFailuresNeverRepeatWhatAServerSent(t *testing.T) {
+	for want, answer := range map[string]string{
+		"镜像出错：failed to parse Location header": "HTTP/1.1 302 Found\r\nLocation: https://203.0.113.9:bad/file?token=private-value\r\nContent-Length: 0\r\n\r\n",
+		"镜像出错：malformed HTTP status code":      "HTTP/1.1 203.0.113.9 token=private-value\r\n\r\n",
+	} {
+		ln, e := net.Listen("tcp", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		go func() {
+			for {
+				c, e := ln.Accept()
+				if e != nil {
+					return
+				}
+				c.Read(make([]byte, 4096))
+				io.WriteString(c, answer)
+				c.Close()
+			}
+		}()
+		_, e = fetchFrom([]source{{"镜像", "http://" + ln.Addr().String() + "/file", noRedirect, 3 * time.Second}}, filepath.Join(t.TempDir(), "file"), 1, time.Second)
+		ln.Close()
+		if e == nil || e.Error() != want {
+			t.Errorf("%v, want %s", e, want)
+		}
+	}
+}
+
 func TestDeadline(t *testing.T) {
 	start := time.Now()
 	e := deadlineCommand(100*time.Millisecond, []string{"/bin/sh", "-c", "sleep 10"}, nil, io.Discard, io.Discard)

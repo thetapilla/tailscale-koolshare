@@ -65,7 +65,8 @@ function harness(initialStorage = {}) {
         watchdog: { enabled: true, last_recovery: '', count_24h: 0 }, core: { installed: '1.102.4', available: '1.104.0', update_available: true, can_rollback: true, can_cleanup: true, keep_previous: true }, ...extra }; }
     function boot() {
         app.init();
-        reply(next(), [{ tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1' }], true);
+        reply(next(), [{ tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1',
+            tailscale_advertise_routes: '0', tailscale_accept_routes: '0' }], true);
         reply(next('tailscale_fettle'), status());
         advance();
     }
@@ -814,6 +815,18 @@ test('remote routes are named for what they accept and say which devices use the
     assert.ok(help.length < 420, help.length + ' characters of help');
 });
 
+test('a setting that was never saved shows what the router uses for it', () => {
+    // The backend's defaults, from its own source.
+    const library = fs.readFileSync(path.join(__dirname, '../plugin/scripts/tailscale_lib.sh'), 'utf8');
+    const reader = library.slice(library.indexOf('ts_config_read() {'), library.indexOf('ts_bits_valid() {'));
+    const defaults = [...reader.matchAll(/ts_read_bool (tailscale_\w+) ([01])\)/g)].map(match => [match[1], match[2] === '1']);
+    assert.equal(defaults.length, 14);
+    const h = harness(); h.app.init(); h.reply(h.next(), [{}]);
+    h.reply(h.next('tailscale_fettle'), h.status()); h.advance();
+    assert.deepEqual(defaults.map(([key]) => [key, h.nodes[key].checked]), defaults);
+    assert.equal(h.nodes.settings_notice.textContent, '');
+});
+
 test('the LAN option follows remote routes and is on unless saved off', () => {
     const h = harness(); h.app.init();
     h.reply(h.next(), [{ tailscale_enable: '1', tailscale_accept_routes: '1' }]);
@@ -828,7 +841,7 @@ test('the LAN option follows remote routes and is on unless saved off', () => {
     assert.equal(h.nodes.tailscale_accept_routes_lan.disabled, true);
     // The saved choice is kept while remote routes are off.
     h.click('apply_settings');
-    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '10000000000010', 'b64.']);
+    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '11110010000010', 'b64.']);
     const off = harness(); off.app.init();
     off.reply(off.next(), [{ tailscale_enable: '1', tailscale_accept_routes: '1', tailscale_accept_routes_lan: '0', tailscale_app_connector: '0' }]);
     off.reply(off.next('tailscale_fettle'), off.status()); off.advance();
@@ -875,7 +888,7 @@ test('the connector setting is the saved one, off when unset, also while the dae
         assert.equal(h.nodes.tailscale_app_connector.disabled, false);
         assert.equal(h.nodes.tailscale_app_connector.checked, bit === '1');
         assert.equal(h.nodes.app_connector_status.style.display, 'none');
-        h.click('apply_settings'); assert.equal(h.next('tailscale_config').body.params[1], '000000000' + bit + '1010');
+        h.click('apply_settings'); assert.equal(h.next('tailscale_config').body.params[1], '011110100' + bit + '1010');
     }
 });
 
@@ -909,11 +922,12 @@ test('connector status lists at most eight unique learned addresses and then sho
         if (count === 8) { assert.ok(h.nodes.app_connector_status.textContent.includes(addresses.join('、'))); }
         else { assert.doesNotMatch(h.nodes.app_connector_status.textContent, /198\.51\.100/); }
     }
-    // The status lists only the first ones and counts them all.
-    const h = harness(); h.boot();
-    h.reply(reach(h, 'tailscale_fettle'), h.status({ app_connector: { advertise: true, tags: ['tag:c'], assigned_domains: ['a.test'],
-        learned: { 'a.test': Array.from({ length: 256 }, (_, index) => '198.51.100.' + index) }, learned_total: 4001, error: '' } }));
-    assert.equal(h.nodes.app_connector_status.textContent, '已分配：a.test；已学习 4001 个地址');
+    // The status counts them all and lists them only when there are few: a part of them is never shown as all.
+    for (const [learned, total] of [[{}, 4001], [{ 'a.test': ['198.51.100.1'] }, 7]]) {
+        const h = harness(); h.boot();
+        h.reply(reach(h, 'tailscale_fettle'), h.status({ app_connector: { advertise: true, tags: ['tag:c'], assigned_domains: ['a.test'], learned, learned_total: total, error: '' } }));
+        assert.equal(h.nodes.app_connector_status.textContent, '已分配：a.test；已学习 ' + total + ' 个地址');
+    }
 });
 
 
@@ -1130,7 +1144,7 @@ test('the UDP port shows the saved value or the default and is sent only when ch
     typePort(changed, ' 41641 ');
     changed.click('apply_settings');
     const write = changed.next('tailscale_config');
-    assert.deepEqual(write.body.params, ['web_submit', '11100010001010', 'b64.', '41641']);
+    assert.deepEqual(write.body.params, ['web_submit', '11111010001010', 'b64.', '41641']);
     assert.equal(changed.nodes.tailscale_port.disabled, true);
 });
 
@@ -1760,6 +1774,26 @@ test('rates and latency disappear when the devices cannot be read any more', () 
     assert.deepEqual(deviceTexts(h)[0].slice(0, 2), ['na', '直连']);
 });
 
+test('rates and latency disappear when it stays unknown whether the service is on', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    watchReply(h, [device('nA')], 1000000, { ping: { id: 'nA', ms: 25 } });
+    watchReply(h, [device('nA', { rx: 3 * 1048576 })], 1003000, { ping: { id: 'nA', ms: 25 } });
+    const figures = () => [deviceTexts(h)[0][2], h.nodes.peer_latency.textContent, h.nodes.peer_chart.children.filter(el => el.tag === 'path').length];
+    const unknown = () => { h.advance(5000); while (h.requests.length) { const r = h.next(); if (r.body.method === 'tailscale_fettle') { h.reply(r, h.status({ enabled: null, error: 'invalid_configuration' })); } else { r.finish('timeout'); } h.advance(); } };
+    unknown(); assert.deepEqual(figures(), ['1.00 MB/s', '25.0 ms', 2]);
+    const asked = watchCalls(h);
+    for (let i = 0; i < 8; i++) { unknown(); }
+    assert.deepEqual(figures(), ['—', '—', 0]);
+    assert.equal(h.nodes.peers_notice.textContent, '暂时读不到 Tailscale 是否启用，正在重试…');
+    assert.equal(watchCalls(h), asked);
+    // Known again, it asks and starts a new curve.
+    h.reply(reach(h, 'tailscale_fettle'), h.status()); h.advance();
+    watchReply(h, [device('nA', { rx: 9 * 1048576 })], 1060000);
+    assert.equal(figures()[0], '—');
+    watchReply(h, [device('nA', { rx: 12 * 1048576 })], 1063000);
+    assert.equal(figures()[0], '1.00 MB/s');
+});
+
 test('a login link that could not be confirmed does not come back by itself', () => {
     const h = harness(); h.boot();
     h.reply(reach(h, 'tailscale_fettle'), h.status({ backend_state: 'NeedsLogin', online: false, auth_url: 'https://login.tailscale.com/a/old' }));
@@ -1788,6 +1822,22 @@ test('an operation the page never sent is not sent long after it was left', () =
         assert.equal(h.nodes.tailscale_accept_dns.checked, true);
         assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
         assert.equal(h.nodes.apply_settings.disabled, false);
+    }
+});
+
+test('an operation is not sent late when the browser froze the page without leaving it', () => {
+    for (const [frozen, sent] of [[20000, true], [1800000, false]]) {
+        const h = harness(); h.boot(); h.advance(5000);
+        const read = h.next('tailscale_fettle');
+        h.click('core_cleanup');
+        // Nothing runs meanwhile. Awake again, the page first hears that the read timed out.
+        h.advance(frozen); read.finish('timeout'); h.advance();
+        if (sent) { assert.deepEqual(h.next('tailscale_core').body.params, ['cleanup']); continue; }
+        assert.equal(h.requests.length, 0);
+        assert.equal(h.nodes.job_state.textContent, '操作没有提交');
+        h.advance(5000); h.reply(h.next('tailscale_fettle'), h.status()); h.advance();
+        assert.equal(h.nodes.core_cleanup.disabled, false);
+        assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_core').length, 0);
     }
 });
 

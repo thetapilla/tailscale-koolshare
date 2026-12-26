@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -114,16 +115,43 @@ func releaseVersion(version string) string {
 	return version
 }
 
-// Credentials as they appear in logs: keys by their prefix, a bearer token of
-// an HTTP header, a JSON member, also inside a quoted string, and a parameter.
+const (
+	secretName = `(?:authkey|access_token|refresh_token|id_token|client_secret|token|password)`
+	// Text from its opening quote up to the closing one, and the same inside
+	// another quoted string, where quotes and backslashes are escaped again.
+	quotedText  = `"(?:[^"\\]|\\.)+`
+	escapedText = `\\"(?:[^"\\]|\\\\(?:\\.|[^"\\])|\\[^"\\])+`
+)
+
+// Credentials as they appear in logs: keys by their prefix, the credential of
+// an HTTP header, a bearer token alone, a JSON member, and a parameter.
 var keyPattern = regexp.MustCompile(`(?i)(tskey-[a-z0-9_-]+|(?:privkey|nodekey|machinekey):[a-f0-9]{32,}` +
+	`|authorization["\\]*\s*[:=]\s*[\["\\]*(?:basic|bearer|digest)\s+[^\s"\\,\]]+` +
 	`|bearer\s+[a-z0-9._~+/=-]{16,}` +
-	`|\\?"(?:authkey|access_token|refresh_token|id_token|client_secret|token|password)\\?"\s*:\s*\\?"[^"\\]+` +
-	`|(?:authkey|access_token|id_token|token|password)=[^\s&"<>]+)`)
+	`|"` + secretName + `"\s*:\s*` + quotedText + `|\\"` + secretName + `\\"\s*:\s*` + escapedText +
+	`|` + secretName + `=(?:` + quotedText + `|` + escapedText + `|'[^']+|[^\s&"<>]+))`)
 
 func redact(s string) string {
 	return keyPattern.ReplaceAllString(authPattern.ReplaceAllString(s, "[authorization link redacted]"), "[credential redacted]")
 }
+
+// maxList is what one list may add to a status. The shell sends the status as a
+// JSON string, and the software center delivers no reply of 128 KiB or more:
+// the page would be left without any. Six lists can grow without end.
+const maxList = 18 << 10
+
+// fit returns list as far as maxList allows.
+func fit(list []string) []string {
+	room := maxList
+	for i, s := range list {
+		b, _ := json.Marshal(s)
+		if room -= len(b) + bytes.Count(b, []byte{'"'}) + bytes.Count(b, []byte{'\\'}) + 1; room < 0 {
+			return list[:i:i]
+		}
+	}
+	return list
+}
+
 func readStatus(socket string) statusResult {
 	out := statusResult{Codes: []string{}, Messages: []string{}, IPs: []string{}, Routes: routeStatus{Advertised: []string{}, Primary: []string{}}, Backend: "Unavailable", AppConnector: emptyConnectorStatus()}
 	c := localClient(socket)
@@ -199,6 +227,15 @@ func readStatus(socket string) statusResult {
 	}
 	out.AppConnector = readConnectorStatus(c, self, p.AppConnector, prefsOK)
 	out.AppConnector.boundLearned(&out.Routes)
+	out.AppConnector.Tags, out.AppConnector.Assigned = fit(out.AppConnector.Tags), fit(out.AppConnector.Assigned)
+	out.Routes.Advertised = fit(out.Routes.Advertised)
+	// The page looks up each advertised route among the primary ones.
+	listed := map[string]bool{}
+	for _, route := range out.Routes.Advertised {
+		listed[route] = true
+	}
+	out.Routes.Primary = slices.DeleteFunc(out.Routes.Primary, func(route string) bool { return !listed[route] })
+	out.Messages = fit(out.Messages)
 	var h struct {
 		Health *struct{ Warnings map[string]json.RawMessage }
 	}
@@ -209,6 +246,7 @@ func readStatus(socket string) statusResult {
 				out.Codes = append(out.Codes, code)
 			}
 		}
+		out.Codes = fit(out.Codes)
 		out.Monitoring = out.WantRunning != nil && out.LoggedOut != nil && out.Sync != nil && out.Online != nil
 	}
 	return out

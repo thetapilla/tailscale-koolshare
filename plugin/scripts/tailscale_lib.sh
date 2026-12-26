@@ -55,7 +55,8 @@ ts_vars() {
     TS_VARS_OUT=$("$HELPER" json-vars "$@" 2>/dev/null) || return 1
     eval "$TS_VARS_OUT"
 }
-ts_bool() { [ "$1" = 1 ] && printf true || printf false; }
+# A switch as JSON; one that could not be read, an empty value, is unknown.
+ts_bool() { case $1 in 1) printf true;; '') printf null;; *) printf false;; esac; }
 # Prints the kernel parameter at PATH under /proc/sys, a whole number. A
 # parameter answers only a read from its start, so cat reads it whole: the
 # shell's read takes one byte at a time and would get the first character.
@@ -175,11 +176,11 @@ ts_job_begin() {
     TS_JOB=$1 TS_REASON=
     mkdir -p "$WEB" 2>/dev/null || :
     # Only sanitized progress goes here. Keep at most 24 jobs, this one
-    # included.
+    # included. One counts while either of its files is left.
     local old
-    for old in $(ls -t "$WEB"/tailscale3_*.json 2>/dev/null | tail -n +24) $(ls -t "$WEB"/tailscale3_*.log 2>/dev/null | tail -n +24); do
-        old=${old##*/tailscale3_}; old=${old%.*}
-        ! ts_job_id "$old" || rm -f "$WEB/tailscale3_$old.json" "$WEB/tailscale3_$old.log" 2>/dev/null || :
+    for old in $(ls -t "$WEB"/tailscale3_*.json "$WEB"/tailscale3_*.log 2>/dev/null |
+            sed 's/.*tailscale3_//; s/\.[a-z]*$//; /^[0-9]\{1,15\}$/!d' | awk '!seen[$0]++' | tail -n +24); do
+        rm -f "$WEB/tailscale3_$old.json" "$WEB/tailscale3_$old.log" 2>/dev/null || :
     done
     for old in $(ls -t "$RUN"/job-*.log 2>/dev/null | tail -n +24); do
         case ${old##*/} in job-*.log) rm -f "$old" "$old.1" "${old%.log}.json";; esac
@@ -522,7 +523,8 @@ ts_ipv4() {
 }
 
 ts_lan() {
-    LAN_IF=$(nvram get lan_ifname 2>/dev/null)
+    # One that cannot be read is not one the firmware does not set.
+    LAN_IF=$(nvram get lan_ifname 2>/dev/null) || return 1
     [ -n "$LAN_IF" ] || LAN_IF=br0
     case $LAN_IF in *[!A-Za-z0-9_.:-]*|-*|'') return 1;; esac
     [ "${#LAN_IF}" -le 15 ] || return 1
@@ -592,12 +594,13 @@ ts_pid_alive() {
 
 ts_cron() {
     which cru >/dev/null 2>&1 || return 0
-    cru d tailscale_watchdog >/dev/null 2>&1
     # The minute task also finishes address-dependent network configuration
     # after authorization. The watchdog flag controls automatic recovery only.
-    if [ "$ENABLE" = 1 ]; then
-        cru a tailscale_watchdog "* * * * * $KSROOT/scripts/tailscale_watchdog" >/dev/null 2>&1
-    fi
+    # Adding it replaces the one in place, which must not go first: cut short
+    # in between, nothing would try again.
+    if [ "$ENABLE" = 1 ]; then cru a tailscale_watchdog "* * * * * $KSROOT/scripts/tailscale_watchdog" >/dev/null 2>&1
+    else cru d tailscale_watchdog >/dev/null 2>&1; fi
+    return 0
 }
 
 ts_chain() {
@@ -1374,10 +1377,16 @@ ts_start() {
     local state want routes= remaining route route_count=0 result rc changed=0 current_connector= relay=off
     local ready_want= ready_state= LOGS_STATE=
     # Keep LAN devices off remote routes before the daemon can install any.
-    # The firewall apply below completes the rules.
-    if [ "$LAN_ROUTES" = 0 ] && ts_lan; then
-        LAN6_NAT=1
-        ts_lan_rules || :
+    # The firewall apply below completes the rules. Without the LAN settings
+    # nothing would keep them off, so nothing starts.
+    if [ "$LAN_ROUTES" = 0 ]; then
+        if ts_lan; then
+            LAN6_NAT=1
+            ts_lan_rules || :
+        elif [ "$ACCEPT" = 1 ]; then
+            ts_fail '局域网地址或子网掩码无效，请检查路由器局域网设置'
+            return 1
+        fi
     fi
     ts_daemon_start || return 1
     # The ready sample holds the state before this start changes anything.
@@ -1525,12 +1534,13 @@ ts_watch_read() {
 }
 
 # Adds this attempt to the ledger. One that is not recorded would not count
-# towards the limit.
+# towards the limit. As in ts_logs_record, nothing is written through what is
+# left under the temporary name.
 ts_watch_record() {
     local ledger="${STATE%/*}/watchdog-ledger" stamp lines=
     for stamp in $WD_HISTORY "$NOW"; do lines="$lines$stamp
 "; done
-    [ ! -d "$ledger" ] && { printf '%s' "$lines" >"$ledger.new"; } 2>/dev/null &&
+    [ ! -d "$ledger" ] && rm -f "$ledger.new" 2>/dev/null && { printf '%s' "$lines" >"$ledger.new"; } 2>/dev/null &&
         chmod 600 "$ledger.new" && mv -f "$ledger.new" "$ledger"
 }
 
@@ -1734,12 +1744,14 @@ ts_watchdog_run() {
     # Only explicit lifecycle/core operations recover interrupted transactions.
     # A cron tick must not race or consume recovery budget for a pending update.
     [ ! -e "$DATA/update.txn" ] && [ ! -L "$DATA/update.txn" ] || return 0
-    ts_config_read || return 1
+    # Read on its own: a submission cut short after it saved "off" left the
+    # service running, and may have left the other settings invalid.
+    ENABLE=$(ts_read_bool tailscale_enable 0) || return 1
     if [ "$ENABLE" != 1 ]; then
-        # A submission cut short after it saved "off" left the service running.
         ! ts_pid_alive || ts_stop
         return 0
     fi
+    ts_config_read || return 1
     [ ! -f "$RUN/manual-stop" ] || return 0
     local sampled=0 listed=0 repair LOGS_STATE=
     # Restoring log uploads corrects a setting: neither the recovery switch nor
@@ -1850,15 +1862,16 @@ ts_status_json() {
     local routes='{"advertised":[],"primary":[]}' app_connector='{"advertise":null,"tags":[],"assigned_domains":[],"wildcards":0,"learned":{},"learned_total":0,"error":"local_api_unavailable"}'
     local installed_build= available_build= update_available=false previous= previous_build= current_target= offered_target= available_arch=
     local cleanup=false keep arch= relay_port= relay_listening= relay_sessions= svm= ips= rx= tx= traffic=null memory
-    local compat_supported=null relay_supported=null enabled=null
+    local compat_supported=null relay_supported=null
     if ! ts_config_read; then
         # One setting that is invalid or unreadable says nothing about the
         # others: the service may well be running.
         error=invalid_configuration
         ENABLE=$(ts_read_bool tailscale_enable 0) || ENABLE=
-        WATCHDOG=$(ts_read_bool tailscale_watchdog_enable 1) || WATCHDOG=0
+        WATCHDOG=$(ts_read_bool tailscale_watchdog_enable 1) || WATCHDOG=
+        COMPAT=$(ts_read_bool tailscale_proxy_compat 1) || COMPAT=
+        RELAY=$(ts_read_bool tailscale_relay_enable 0) || RELAY=
     fi
-    [ -z "$ENABLE" ] || enabled=$(ts_bool "$ENABLE")
     rm -f "$file"
     # One helper start samples LocalAPI and reads the core records. A field the
     # sample lacks reads as empty; the checks below fill in what the page
@@ -1933,10 +1946,10 @@ ts_status_json() {
     local last=
     [ "$WD_LAST" = 0 ] || last=$WD_LAST
     printf '{"schema":1,"enabled":%s,"plugin_version":"3.7.0","core_version":%s,"backend_state":%s,"online":%s,"health_codes":%s,"health_messages":%s,"auth_url":%s,"monitoring_available":%s,"watchdog":{"enabled":%s,"last_recovery":%s,"count_24h":%s},"core":{"installed":%s,"installed_build":%s,"available":%s,"available_build":%s,"update_available":%s,"previous":%s,"previous_build":%s,"can_rollback":%s,"can_cleanup":%s,"keep_previous":%s,"arch":%s}' \
-        "$enabled" "$(ts_quote "$version")" "$(ts_quote "$backend")" "$online" "$codes" "$messages" "$(ts_quote "$auth")" "$monitoring" "$(ts_bool "$WATCHDOG")" "$(ts_quote "$last")" "$WD_COUNT" "$(ts_quote "$installed")" "$(ts_quote "$installed_build")" "$(ts_quote "$available")" "$(ts_quote "$available_build")" "$update_available" "$(ts_quote "$previous")" "$(ts_quote "$previous_build")" "$rollback" "$cleanup" "$(ts_bool "$keep")" "$(ts_quote "$arch")"
+        "$(ts_bool "$ENABLE")" "$(ts_quote "$version")" "$(ts_quote "$backend")" "$online" "$codes" "$messages" "$(ts_quote "$auth")" "$monitoring" "$(ts_bool "$WATCHDOG")" "$(ts_quote "$last")" "$WD_COUNT" "$(ts_quote "$installed")" "$(ts_quote "$installed_build")" "$(ts_quote "$available")" "$(ts_quote "$available_build")" "$update_available" "$(ts_quote "$previous")" "$(ts_quote "$previous_build")" "$rollback" "$cleanup" "$(ts_bool "$keep")" "$(ts_quote "$arch")"
     printf ',"core_version_long":%s,"routes":%s,"app_connector":%s' "$(ts_quote "$version_long")" "$routes" "$app_connector"
     printf ',"proxy_compat":{"enabled":%s,"supported":%s,"src_valid_mark":%s},"relay":{"enabled":%s,"supported":%s,"port":%s,"listening":%s,"sessions":%s}' \
-        "$(ts_bool "${COMPAT:-0}")" "$compat_supported" "$svm" "$(ts_bool "${RELAY:-0}")" "$relay_supported" \
+        "$(ts_bool "$COMPAT")" "$compat_supported" "$svm" "$(ts_bool "$RELAY")" "$relay_supported" \
         "$relay_port" "$relay_listening" "$relay_sessions"
     printf ',"ips":%s,"traffic":%s,"lan":%s,"memory_kb":%s' "$ips" "$traffic" "$(ts_quote "$LAN_CIDR")" "$memory"
     [ -z "$error" ] || printf ',"error":%s' "$(ts_quote "$error")"

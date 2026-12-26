@@ -459,11 +459,13 @@ func downloadFailure(e error) string {
 	case errors.As(e, &timeout) && timeout.Timeout():
 		return "连接超时"
 	}
-	// The innermost error: the ones around it carry the URL and addresses.
+	// The innermost error: the ones around it carry the URL and addresses. What
+	// a server sent may hold some as well, and Go quotes it.
 	for inner := e; inner != nil; inner = errors.Unwrap(inner) {
 		e = inner
 	}
-	return "出错：" + plainText(e.Error(), 120)
+	text, _, _ := strings.Cut(e.Error(), `"`)
+	return strings.TrimSuffix("出错："+strings.TrimSpace(plainText(text, 120)), "：")
 }
 func extract(src, meta, dest string) error {
 	b, e := readLimited(meta, 65536)

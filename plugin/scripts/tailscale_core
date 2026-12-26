@@ -35,18 +35,24 @@ ts_job_begin "${ID:-$(date +%s)}" || exit 1
 # lengthy step: a choice another page saves after that is the newer one.
 saved=1
 [ -z "$KEEP" ] || dbus set "tailscale_core_keep_previous=$KEEP" >/dev/null 2>&1 || saved=0
+# The choice in force when an update is accepted is the one its page confirmed.
+# Another page may save a new choice from then on; it applies to the next update.
+if [ "$ACTION" = update ] && [ -z "$KEEP" ]; then
+    KEEP=$(ts_read_bool tailscale_core_keep_previous 1) || KEEP=1
+fi
 ts_reply "{\"accepted\":true,\"job_id\":\"$TS_JOB\"}"
 if [ "$saved" = 0 ]; then
     ts_job_write failed configuration '无法保存旧核心保留设置，未执行更新；请检查存储空间后重试'
     exit 1
 fi
-# The choice in force when an update starts is the one its page confirmed.
-# Another page may save a new choice meanwhile; it applies to the next update.
-if [ "$ACTION" = update ] && [ -z "$KEEP" ]; then
-    KEEP=$(ts_read_bool tailscale_core_keep_previous 1) || KEEP=1
-fi
 if ! ts_core_recover; then
     ts_job_write failed recovery_required "${TS_REASON:-上次核心操作未能恢复，请保留日志并生成诊断摘要}"
+    exit 1
+fi
+# The old core is back but the service is down: going on could delete the core
+# that worked last, and would report success. The next request finds no record.
+if [ "$CORE_STARTED" = 0 ]; then
+    ts_job_write failed recovery "上次核心操作被中断，已恢复原来的核心，但服务没有启动成功：$CORE_START_REASON"
     exit 1
 fi
 TS_CORE_KEEP=$KEEP

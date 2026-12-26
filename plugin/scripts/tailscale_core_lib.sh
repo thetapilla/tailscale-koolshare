@@ -9,21 +9,31 @@ ts_core_target() {
     [ -d "$DATA/$target" ] || return 1
     printf '%s\n' "$target"
 }
+# Checks the core in DIR. With "current" it is the one in use, which no download
+# repairs.
 ts_core_valid() {
-    local dir=$1 expected= described= actual version
-    # Without the names it is started by, a core is of no use either.
-    [ -f "$dir/descriptor.json" ] && [ -x "$dir/tailscale.combined" ] && [ -x "$dir/tailscale" ] && [ -x "$dir/tailscaled" ] &&
+    local dir=$1 which=核心 advice=请重新下载核心后重试 expected= described= actual version name
+    [ "${2:-}" != current ] || which=当前核心 advice='请先卸载再重新安装插件；设备身份和设置都会保留'
+    # The names it is started by are links to its one program. One that is
+    # missing, or leads elsewhere, is put back.
+    for name in tailscale tailscaled; do
+        [ -L "$dir/$name" ] || [ ! -e "$dir/$name" ] || continue
+        [ "$(readlink "$dir/$name")" = tailscale.combined ] ||
+            { rm -f "$dir/$name" && ln -s tailscale.combined "$dir/$name"; } 2>/dev/null || :
+    done
+    [ -f "$dir/descriptor.json" ] && [ -x "$dir/tailscale.combined" ] &&
+        [ -f "$dir/tailscale" ] && [ -x "$dir/tailscale" ] && [ -f "$dir/tailscaled" ] && [ -x "$dir/tailscaled" ] &&
         ts_vars @"$dir/descriptor.json" expected=binary_sha256 described=version && [ "${#expected}" = 64 ] || {
-        ts_fail '核心文件不完整，请重新下载核心后重试'; return 1;
+        ts_fail "${which}文件不完整，${advice}"; return 1;
     }
     actual=$("$HELPER" sha256 "$dir/tailscale.combined") || {
-        ts_fail '无法读取核心文件的校验值，请检查核心文件和存储状态'; return 1;
+        ts_fail "无法读取${which}文件的校验值，请检查核心文件和存储状态"; return 1;
     }
     [ "$actual" = "$expected" ] || {
-        ts_fail '核心文件校验失败，已停止切换；请重新下载核心后重试'; return 1;
+        ts_fail "${which}文件校验失败，已停止切换；${advice}"; return 1;
     }
     version=$("$HELPER" version "$dir/tailscale.combined") && [ "$version" = "$described" ] || {
-        ts_fail '核心无法运行，或版本与发布信息不符'; return 1;
+        ts_fail "${which}无法运行，或版本与发布信息不符"; return 1;
     }
 }
 # True when the core VERSION BUILD is older than the core VERSION2 BUILD2. A
@@ -39,6 +49,15 @@ ts_core_older() {
     [ "$2" = "$6" ] || { [ "$2" -lt "$6" ]; return; }
     [ "$3" = "$7" ] || { [ "$3" -lt "$7" ]; return; }
     [ "$4" -lt "$8" ]
+}
+# True when the core the link A names is older than the one B names. A and B are
+# "current" and "previous". False as well when that cannot be told.
+ts_core_link_older() {
+    local version= build= version2= build2=
+    ts_core_target "$DATA/$1" >/dev/null && ts_core_target "$DATA/$2" >/dev/null &&
+        ts_vars @"$DATA/$1/descriptor.json" version=version build=build \
+            @"$DATA/$2/descriptor.json" version2=version build2=build &&
+        ts_core_older "$version" "$build" "$version2" "$build2"
 }
 # True when a core other than TARGET still occupies storage.
 ts_core_stale() {
@@ -63,7 +82,7 @@ ts_core_prune() {
     case $mode in
         unreachable) previous=$(ts_core_target "$DATA/previous") || previous=;;
         all)
-            ts_core_valid "$DATA/$current" || { ts_fail '当前核心未通过校验，已保留旧核心'; return 1; }
+            ts_core_valid "$DATA/$current" current || { ts_fail '当前核心未通过校验，已保留旧核心'; return 1; }
             rm -f "$DATA/previous" || return 1;;
         *) return 1;;
     esac
@@ -76,10 +95,18 @@ ts_core_prune() {
     done
     sync
 }
+# Records PHASE. What the record says, and the identity backup it speaks of, are
+# on the disk before it takes its name: a power loss leaves the last record or
+# this one, never an empty one. Once it has its name it counts, whatever a
+# later flush reports.
 ts_core_journal() {
     printf '{"phase":"%s","old":"%s","new":"%s","had_state":"%s","enabled":"%s"}\n' \
-        "$1" "$CORE_OLD" "$CORE_NEW" "$CORE_HAD_STATE" "$CORE_ENABLED" >"$DATA/.update.txn.$$" || return 1
-    chmod 600 "$DATA/.update.txn.$$" && mv -f "$DATA/.update.txn.$$" "$DATA/update.txn" && sync
+        "$1" "$CORE_OLD" "$CORE_NEW" "$CORE_HAD_STATE" "$CORE_ENABLED" >"$DATA/.update.txn.$$" &&
+        chmod 600 "$DATA/.update.txn.$$" || return 1
+    sync
+    mv -f "$DATA/.update.txn.$$" "$DATA/update.txn" || return 1
+    sync
+    return 0
 }
 ts_core_read_journal() {
     # A missing field stays empty, which the checks below reject.
@@ -94,31 +121,52 @@ ts_core_read_journal() {
     case $CORE_PHASE in prepared|backed_up|switched|committed) ;; *) return 1;; esac
 }
 # Ends a transaction. The record goes first: while it exists it needs the
-# identity backup.
-ts_core_forget() { rm -f "$DATA/update.txn" && rm -f "$DATA/update.state" && sync; }
+# identity backup. A backup that stays is of no use and no harm.
+ts_core_forget() {
+    rm -f "$DATA/update.txn" || return 1
+    rm -f "$DATA/update.state" || :
+    sync
+    return 0
+}
+# Sets CORE_HAD_STATE to 1 when the saved state holds a login. A login adds a
+# profile to it and a logout removes that, while the file itself stays: only a
+# login is an identity to keep.
+ts_core_login() {
+    CORE_HAD_STATE=0
+    [ -s "$STATE" ] || return 0
+    grep -q '"profile-' "$STATE"
+    case $? in 0) CORE_HAD_STATE=1;; 1) ;; *) ts_fail '无法读取连接身份，未切换核心'; return 1;; esac
+}
 # Puts back the core and the identity from before an interrupted or failed
-# switch. Sets CORE_STARTED to 0 when the service did not start with them.
+# switch, and finishes one that was committed. Sets CORE_STARTED to 0 when the
+# service did not start with them, and CORE_START_REASON to why.
 ts_core_recover() {
-    CORE_STARTED=1
+    CORE_STARTED=1 CORE_START_REASON=
     [ -e "$DATA/update.txn" ] || [ -L "$DATA/update.txn" ] || return 0
     [ "$TS_LOCKED" = 1 ] || return 1
     [ ! -L "$DATA/update.txn" ] && [ -f "$DATA/update.txn" ] && ts_core_read_journal || {
         ts_fail '核心恢复记录无效，请保留记录并检查诊断摘要'; return 1;
     }
     if [ "$CORE_PHASE" = committed ]; then
-        "$HELPER" atomic-link "$CORE_OLD" "$DATA/previous" || return 1
-        ts_core_forget
+        "$HELPER" atomic-link "$CORE_OLD" "$DATA/previous" && ts_core_forget || return 1
+        ts_core_settle
         return
     fi
     ts_core_valid "$DATA/$CORE_OLD" || return 1
+    # The minute task stays, as in a restart: it tries again when the service
+    # does not start.
+    local TS_RESTARTING=$CORE_ENABLED reason
     ts_stop || return 1
     "$HELPER" atomic-link "$CORE_OLD" "$DATA/current" || { ts_fail '恢复上一核心时写入失败，请检查存储空间'; return 1; }
     if [ "$CORE_PHASE" = backed_up ] || [ "$CORE_PHASE" = switched ]; then
         # Without a login before the switch there is none to put back, and one
-        # made meanwhile stays.
+        # made meanwhile stays. A backup that does not end like the core's
+        # file, with a brace, is not all of it.
         if [ "$CORE_HAD_STATE" = 1 ]; then
-            [ -s "$DATA/update.state" ] || { ts_fail '找不到切换核心前保存的连接身份，无法自动恢复'; return 1; }
-            cp -p "$DATA/update.state" "$STATE.recovery" && chmod 600 "$STATE.recovery" && sync &&
+            case $(tail -c 2 "$DATA/update.state" 2>/dev/null) in *'}') ;; *)
+                ts_fail '找不到切换核心前保存的连接身份，无法自动恢复'; return 1;;
+            esac
+            rm -f "$STATE.recovery" && cp -p "$DATA/update.state" "$STATE.recovery" && chmod 600 "$STATE.recovery" && sync &&
                 mv -f "$STATE.recovery" "$STATE" || { ts_fail '恢复连接身份时写入失败，请检查存储空间'; return 1; }
         fi
     fi
@@ -126,12 +174,12 @@ ts_core_recover() {
     # Core and identity are back, so the record has done its work. It goes
     # before the start: automatic recovery waits while it exists, and settings
     # that keep the service from starting could not be corrected.
-    ts_core_forget || return 1
+    ts_core_forget || { ts_fail '无法删除核心恢复记录，请检查存储空间'; return 1; }
     ts_job_log '已恢复中断操作前的核心'
     [ "$CORE_ENABLED" = 1 ] || return 0
-    local reason=${TS_REASON:-}
-    ts_start || CORE_STARTED=0
     # Not why the operation itself failed, if it did.
+    reason=${TS_REASON:-} TS_REASON=
+    ts_start || CORE_STARTED=0 CORE_START_REASON=${TS_REASON:-请查看诊断摘要}
     TS_REASON=$reason
 }
 # The helper tries GitHub first and its mirror second. Neither is trusted:
@@ -160,13 +208,13 @@ ts_core_check() {
 ts_core_check_feed() {
     local tmp=$1 arch= current version= comparison installed_build=legacy offered_build=
     ts_vars @"$DATA/current/descriptor.json" arch=arch installed_build=build || :
-    case $arch in arm|arm64) ;; *) ts_fail '无法读取当前核心的信息，请重新安装插件'; return 1;; esac
+    case $arch in arm|arm64) ;; *) ts_fail '无法读取当前核心的信息，请先卸载再重新安装插件；设备身份和设置都会保留'; return 1;; esac
     ts_job_write running checking '正在检查核心更新'
     ts_core_fetch 'https://github.com/thetapilla/tailscale-koolshare/releases/download/core-stable/manifest.json' "$tmp.json" 65536 || return 1
     "$HELPER" verify "$tmp.json" "$DATA/release.pub" "$arch" >"$tmp.descriptor" || {
         ts_fail '核心的发布信息没有通过签名校验，已停止'; return 1;
     }
-    current=$("$HELPER" version "$DATA/current/tailscale.combined") || { ts_fail '当前核心无法运行，请重新安装插件'; return 1; }
+    current=$("$HELPER" version "$DATA/current/tailscale.combined") || { ts_fail '当前核心无法运行，请先卸载再重新安装插件；设备身份和设置都会保留'; return 1; }
     ts_vars @"$tmp.descriptor" version=version offered_build=build || return 1
     [ -n "$version" ] || return 1
     comparison=$("$HELPER" compare "$version" "$current") || return 1
@@ -308,22 +356,21 @@ ts_core_switch() {
     CORE_NEW=$1
     CORE_OLD=$(ts_core_target "$DATA/current") || return 1
     [ "$CORE_NEW" != "$CORE_OLD" ] || return 0
-    ts_core_valid "$DATA/$CORE_NEW" && ts_core_valid "$DATA/$CORE_OLD" || return 1
+    ts_core_valid "$DATA/$CORE_NEW" && ts_core_valid "$DATA/$CORE_OLD" current || return 1
     ts_config_read || { ts_fail '已保存的设置无效，未切换核心；请在插件页面重新应用设置后再试'; return 1; }
-    # A login adds a profile to the state and a logout removes it, while the
-    # file itself stays: only a login is an identity to keep.
-    CORE_ENABLED=$ENABLE; CORE_HAD_STATE=0
-    if [ -s "$STATE" ]; then
-        grep -q '"profile-' "$STATE"
-        case $? in 0) CORE_HAD_STATE=1;; 1) ;; *) ts_fail '无法读取连接身份，未切换核心'; return 1;; esac
-    fi
+    CORE_ENABLED=$ENABLE
+    ts_core_login || return 1
     old_state=; old_id=
     if [ "$ENABLE" = 1 ]; then
         ts_status_vars "$RUN/pre-update-status.json" old_state=backend_state old_id=node_id || :
     fi
     ts_core_journal prepared || { ts_fail "$unsaved"; return 1; }
     ts_job_write running switching '正在切换核心，连接可能短暂中断'
+    # The minute task stays, as in a restart.
+    local TS_RESTARTING=$ENABLE
     if ! ts_stop; then ts_core_recover; return 1; fi
+    # The daemon may have saved a login since the first look.
+    ts_core_login || { ts_core_recover; return 1; }
     if [ "$CORE_HAD_STATE" = 1 ]; then
         cp -p "$STATE" "$DATA/update.state" && chmod 600 "$DATA/update.state" || {
             ts_fail '无法备份连接身份，请检查存储空间'; ts_core_recover; return 1;
@@ -360,9 +407,9 @@ ts_core_update() {
     current=$(ts_core_target "$DATA/current") || return 1
     if [ "$current" = "$target" ]; then
         ts_vars @"$DATA/current/descriptor.json" installed=binary_sha256 || :
-        [ "$installed" = "$offered" ] && ts_core_valid "$DATA/current" || {
+        [ "$installed" = "$offered" ] && ts_core_valid "$DATA/current" current || {
             rm -rf "$tmp"
-            ts_fail '已安装的同版本核心与发布信息不一致，请重新安装插件'; return 1;
+            ts_fail '已安装的同版本核心与发布信息不一致，请先卸载再重新安装插件；设备身份和设置都会保留'; return 1;
         }
         ts_job_log '当前已安装更新源提供的核心，无需更新'; rm -rf "$tmp"; return 0
     fi
@@ -394,7 +441,16 @@ ts_core_update() {
     fi
     rm -rf "$tmp"
     ts_core_switch "$target" || return $?
-    ts_core_retain
+    ts_core_settle
+}
+# Deletes what a committed switch leaves to delete: after a rollback the newer
+# core, after an update what the retention choice says. The switch has succeeded,
+# whether or not this does.
+ts_core_settle() {
+    if ! ts_core_link_older current previous; then ts_core_retain
+    elif ts_core_prune all; then ts_job_log '已删除回退前的核心；需要时可以重新更新'
+    else ts_job_log '回退前的核心未能全部删除，可稍后使用「清理旧版核心」重试'; fi
+    return 0
 }
 # Applies the retention choice once the new core is committed: the one the
 # update started with (TS_CORE_KEEP), else the saved one. The update has
@@ -421,16 +477,10 @@ ts_core_cleanup() {
 }
 # Undoes an update: goes back to the older core, then deletes the newer one.
 ts_core_rollback() {
-    local target version= build= current= current_build=
-    target=$(ts_core_target "$DATA/previous") &&
-        ts_vars @"$DATA/previous/descriptor.json" version=version build=build \
-            @"$DATA/current/descriptor.json" current=version current_build=build &&
-        ts_core_older "$version" "$build" "$current" "$current_build" ||
-        { ts_fail '没有可回退的上一核心'; return 1; }
+    local target
+    target=$(ts_core_target "$DATA/previous") && ts_core_link_older previous current || { ts_fail '没有可回退的上一核心'; return 1; }
     # Snapshot the current state in this transaction; never replay old backup
     # state merely because a user requested a later manual rollback.
     ts_core_switch "$target" || return $?
-    # The rollback has succeeded, whether or not this does.
-    if ts_core_prune all; then ts_job_log '已删除回退前的核心；需要时可以重新更新'
-    else ts_job_log '回退前的核心未能全部删除，可稍后使用「清理旧版核心」重试'; fi
+    ts_core_settle
 }

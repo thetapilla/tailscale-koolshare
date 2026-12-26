@@ -57,13 +57,19 @@ func TestCredentialsAreRedactedInTheFormsLogsUse(t *testing.T) {
 		`{"access_token":"secret-part","expires_in":3600}`,
 		`body {\"id_token\": \"secret-part\"}`,
 		"password=secret-part&next=1",
+		// A value ends at its closing quote, not at a character it escapes.
+		`{"password":"pre\\secret-part"}`, `{"password":"pre\"secret-part"}`, `{"password":"\u0070secret-part"}`,
+		`body {\"token\":\"pre\\\"secret-part\"}`, `body {\"token\":\"pre\\\\secret-part\"}`, `body {\"token\":\"\\u0070secret-part\"}`,
+		`password="pass secret-part"`, `password="pass\" secret-part"`, `password='pass secret-part'`, `password=\"pass secret-part\"`,
+		// A header names its scheme, so the credential may be of any length.
+		"Authorization: Bearer secret-part", "Proxy-Authorization: Basic secret-part==", `"Authorization":["Bearer secret-part"]`,
 	} {
 		if got := redact(s); strings.Contains(got, "secret-part") || !strings.Contains(got, "[credential redacted]") {
 			t.Errorf("%s -> %s", s, got)
 		}
 	}
 	// Words that only resemble one stay readable.
-	for _, s := range []string{"a bearer of news", `{"token":null}`, "the token expired", "token: 3 left"} {
+	for _, s := range []string{"a bearer of news", `{"token":null}`, "the token expired", "token: 3 left", "needs machine authorization: visit the console"} {
 		if got := redact(s); got != s {
 			t.Errorf("%s -> %s", s, got)
 		}

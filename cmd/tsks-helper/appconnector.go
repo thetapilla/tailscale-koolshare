@@ -45,27 +45,25 @@ type connectorStatus struct {
 	Error     string              `json:"error"`
 }
 
-// maxLearned bounds the learned addresses a status lists. A connector keeps
-// every address it ever learned, and the software center delivers no reply of
-// 128 KiB or more: some thousand addresses would leave the page without any
-// status.
-const maxLearned = 256
+// maxLearned is how many learned addresses the page names; of more it shows
+// only the number. A connector keeps every address it ever learned.
+const maxLearned = 8
 
-// boundLearned counts the learned addresses, each once, leaves at most
-// maxLearned of them in the list, and takes the host routes the core advertises
-// for them out of routes, which would repeat each one twice.
+// boundLearned counts the learned addresses, each once, lists each of them once
+// when there are at most maxLearned and none otherwise, and takes the host
+// routes the core advertises for them out of routes.
 func (s *connectorStatus) boundLearned(routes *routeStatus) {
-	own := map[string]bool{}
-	listed, room := map[string][]string{}, maxLearned
+	own, listed := map[string]bool{}, map[string][]string{}
 	for _, domain := range slices.Sorted(maps.Keys(s.Learned)) {
-		addresses := s.Learned[domain]
-		for _, address := range addresses {
-			own[address] = true
+		for _, address := range s.Learned[domain] {
+			if !own[address] {
+				own[address] = true
+				listed[domain] = append(listed[domain], address)
+			}
 		}
-		if n := min(len(addresses), room); n > 0 {
-			listed[domain] = addresses[:n]
-			room -= n
-		}
+	}
+	if len(own) > maxLearned {
+		listed = map[string][]string{}
 	}
 	s.Learned, s.Total = listed, len(own)
 	learned := func(route string) bool {

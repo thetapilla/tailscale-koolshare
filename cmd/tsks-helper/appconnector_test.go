@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -511,9 +512,9 @@ func TestPrimeProductionTransportUsesOwnAddress(t *testing.T) {
 	}
 }
 
-// The software center delivers no reply of 128 KiB or more, and a connector
-// keeps every address it ever learned.
-func TestStatusStaysSmallWhateverAConnectorLearned(t *testing.T) {
+// The software center delivers no reply of 128 KiB or more. A connector keeps
+// every address it ever learned, and its core advertises each of them.
+func TestStatusStaysSmallWhateverItHolds(t *testing.T) {
 	domains, routes := map[string][]string{}, []string{"192.168.50.0/24", "2001:db8::/32"}
 	learn := func(domain, ip, bits string) {
 		domains[domain] = append(domains[domain], ip)
@@ -526,38 +527,101 @@ func TestStatusStaysSmallWhateverAConnectorLearned(t *testing.T) {
 	}
 	advertised, _ := json.Marshal(routes)
 	learned, _ := json.Marshal(map[string]any{"Domains": domains})
-	socket := testSocket(t)
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
+	own := routes[:2]
+	for _, tc := range []struct {
+		name              string
+		learned           []byte
+		domains, messages int
+		total             int
+	}{
+		{"learned", learned, 1, 1, 4001},
+		// Which routes are the connector's is not known then.
+		{"learned unknown", nil, 1, 1, 0},
+		{"every list long", nil, 600, 600, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var assigned, messages []string
+			for i := range tc.domains {
+				assigned = append(assigned, fmt.Sprintf("%03d.%stest", i, strings.Repeat(strings.Repeat("x", 60)+".", 3)))
+			}
+			for i := range tc.messages {
+				messages = append(messages, fmt.Sprintf(`%03d "quoted" \ %s`, i, strings.Repeat("长", 60)))
+			}
+			attr, _ := json.Marshal(map[string]any{"connectors": []string{"tag:c"}, "domains": assigned})
+			status, _ := json.Marshal(map[string]any{"Version": "1.106.6", "BackendState": "Running", "Health": messages, "Self": map[string]any{
+				"Online": true, "Tags": []string{"tag:c"}, "PrimaryRoutes": json.RawMessage(advertised),
+				"CapMap": map[string]any{"tailscale.com/app-connectors": []json.RawMessage{attr}}}})
+			socket := testSocket(t)
+			ln, err := net.Listen("unix", socket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/localapi/v0/status":
+					w.Write(status)
+				case "/localapi/v0/prefs":
+					fmt.Fprintf(w, `{"AppConnector":{"Advertise":true},"AdvertiseRoutes":%s}`, advertised)
+				case "/localapi/v0/appc-route-info":
+					if tc.learned == nil {
+						w.WriteHeader(http.StatusServiceUnavailable)
+					}
+					w.Write(tc.learned)
+				default:
+					fmt.Fprint(w, `{}`)
+				}
+			})}
+			go srv.Serve(ln)
+			defer srv.Close()
+			got := readStatus(socket)
+			if len(got.AppConnector.Learned) != 0 || got.AppConnector.Total != tc.total {
+				t.Errorf("%d of %d addresses listed", len(got.AppConnector.Learned), got.AppConnector.Total)
+			}
+			if n := len(got.Routes.Advertised); n < 2 || !reflect.DeepEqual(got.Routes.Advertised[:2], own) || tc.total != 0 && n != 2 {
+				t.Errorf("%d routes", n)
+			}
+			// The page takes a route that is not among the primary ones for one
+			// that is not in effect.
+			if !reflect.DeepEqual(got.Routes.Primary, got.Routes.Advertised) {
+				t.Errorf("%d routes, %d of them primary", len(got.Routes.Advertised), len(got.Routes.Primary))
+			}
+			if n := len(got.AppConnector.Assigned); n == 0 || !reflect.DeepEqual(got.AppConnector.Assigned, assigned[:n]) || tc.domains == 1 && n != 1 {
+				t.Errorf("%d of %d domains listed", n, tc.domains)
+			}
+			// The shell sends it as a JSON string and adds some 3 KB to it.
+			b, _ := json.Marshal(got)
+			if n := len(b) + bytes.Count(b, []byte{'"'}) + bytes.Count(b, []byte{'\\'}); n > 120000 {
+				t.Errorf("a status of %d bytes", n)
+			}
+		})
 	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/localapi/v0/status":
-			fmt.Fprintf(w, `{"Version":"1.106.6","BackendState":"Running","Self":{"Online":true,"Tags":["tag:c"],"PrimaryRoutes":%s}}`, advertised)
-		case "/localapi/v0/prefs":
-			fmt.Fprintf(w, `{"AppConnector":{"Advertise":true},"AdvertiseRoutes":%s}`, advertised)
-		case "/localapi/v0/appc-route-info":
-			w.Write(learned)
-		default:
-			fmt.Fprint(w, `{}`)
+}
+
+// The page names the learned addresses when there are few of them, however
+// many domains share one.
+func TestLearnedAddressesAreListedAllOrNotAtAll(t *testing.T) {
+	for more, listed := range map[int]int{0: 1, 7: 8, 8: 0} {
+		s := connectorStatus{Learned: map[string][]string{"z.test": {}}}
+		for i := range 300 {
+			s.Learned[fmt.Sprintf("%03d.test", i)] = []string{"203.0.113.1"}
 		}
-	})}
-	go srv.Serve(ln)
-	defer srv.Close()
-	got := readStatus(socket)
-	listed := 0
-	for _, ips := range got.AppConnector.Learned {
-		listed += len(ips)
-	}
-	if listed != 256 || got.AppConnector.Total != 4001 {
-		t.Fatalf("%d of %d addresses listed", listed, got.AppConnector.Total)
-	}
-	want := []string{"192.168.50.0/24", "2001:db8::/32"}
-	if !reflect.DeepEqual(got.Routes.Advertised, want) || !reflect.DeepEqual(got.Routes.Primary, want) {
-		t.Fatalf("%d and %d routes, want %v", len(got.Routes.Advertised), len(got.Routes.Primary), want)
-	}
-	if b, _ := json.Marshal(got); len(b) > 60000 {
-		t.Fatalf("a status of %d bytes", len(b))
+		for i := range more {
+			s.Learned["z.test"] = append(s.Learned["z.test"], fmt.Sprintf("203.0.113.%d", i+2))
+		}
+		s.boundLearned(&routeStatus{})
+		got := map[string]int{}
+		for _, addresses := range s.Learned {
+			for _, address := range addresses {
+				got[address]++
+			}
+		}
+		for address, times := range got {
+			if times != 1 {
+				t.Errorf("%s listed %d times", address, times)
+			}
+		}
+		if len(got) != listed || s.Total != more+1 {
+			t.Errorf("%d addresses: %d listed, total %d", more+1, len(got), s.Total)
+		}
 	}
 }

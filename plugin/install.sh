@@ -170,6 +170,10 @@ elf_ok() {
 
 core_invalid() { CORE_ERROR=$1; return 1; }
 
+# The installed core is damaged. Its directory may have the bundled core's name,
+# so it is not replaced here; uninstalling deletes it and keeps what matters.
+core_damaged() { fail "已安装核心校验失败：$1。请先在软件中心卸载本插件，再重新安装；设备身份和设置都会保留"; }
+
 validate_core() {
     local binary=$1 descriptor=$2 described= expected size version actual fields
     CORE_ERROR=
@@ -224,16 +228,16 @@ detect_switch() {
         return 0
     fi
     target=$(readlink "$DATA/current")
-    core_link_ok "$target" || fail '已安装核心目录结构无效'
-    arch=$("$VERIFIED_HELPER" json-get "$DATA/$target/descriptor.json" arch) || fail '已安装核心校验失败：核心描述缺少必要字段'
+    core_link_ok "$target" || core_damaged '核心目录结构无效'
+    arch=$("$VERIFIED_HELPER" json-get "$DATA/$target/descriptor.json" arch) || core_damaged '核心描述缺少必要字段'
     # Only a core that really is the other architecture is replaced.
-    [ "$arch" = "$(installed_arch)" ] || fail '已安装核心校验失败：核心目录与描述中的架构不一致'
+    [ "$arch" = "$(installed_arch)" ] || core_damaged '核心目录与描述中的架构不一致'
     case $arch in
         "$ARCH") return 0;;
         "$other") SWITCH_FROM=$other;;
-        *) fail '已安装核心校验失败：核心描述中的架构无效';;
+        *) core_damaged '核心描述中的架构无效';;
     esac
-    elf_ok "$DATA/$target/tailscale.combined" "$other" || fail '已安装核心校验失败：核心 ELF 格式或架构不匹配'
+    elf_ok "$DATA/$target/tailscale.combined" "$other" || core_damaged '核心 ELF 格式或架构不匹配'
     # Switching deletes every installed core, so the plugin must be stopped.
     # A setting that cannot be read is not taken for stopped.
     enable=$(dbus get tailscale_enable) || fail '无法读取插件设置，没有做任何改动'
@@ -274,11 +278,16 @@ orphan_cores() {
 # Keeps the installed core, or stages the bundled one in STAGE/core. Without an
 # installed core the store is empty by now: see orphan_cores.
 prepare_core() {
+    local name
     if [ -L "$DATA/current" ]; then
         SELECTED=$(readlink "$DATA/current")
-        core_link_ok "$SELECTED" || fail '已安装核心目录结构无效'
-        validate_core "$DATA/$SELECTED/tailscale.combined" "$DATA/$SELECTED/descriptor.json" || fail "已安装核心校验失败：$CORE_ERROR"
-        [ "$(readlink "$DATA/$SELECTED/tailscale")" = tailscale.combined ] && [ "$(readlink "$DATA/$SELECTED/tailscaled")" = tailscale.combined ] || fail '已安装核心链接无效'
+        core_link_ok "$SELECTED" || core_damaged '核心目录结构无效'
+        validate_core "$DATA/$SELECTED/tailscale.combined" "$DATA/$SELECTED/descriptor.json" || core_damaged "$CORE_ERROR"
+        # The names it is started by are links to the program just checked.
+        for name in tailscale tailscaled; do
+            [ "$(readlink "$DATA/$SELECTED/$name")" = tailscale.combined ] ||
+                { rm -rf "$DATA/$SELECTED/$name" && ln -s tailscale.combined "$DATA/$SELECTED/$name"; } || fail '无法修复已安装核心的链接'
+        done
         say '保留已安装核心；可在插件页面手动检查更新。'
         return
     fi
@@ -418,7 +427,9 @@ LOCKED=1
 # take the space this one needs. A later one may hold the only good backup.
 for path in "$KSROOT"/.tailscale-install.[0-9]*; do
     # Only names given above: a process ID, with ".1" added to a taken one.
-    case ${path##*/.tailscale-install.} in *[!0-9.]*) continue;; esac
+    name=${path##*/.tailscale-install.}
+    while :; do case $name in *.1) name=${name%.1};; *) break;; esac; done
+    case $name in ''|*[!0-9]*) continue;; esac
     [ -d "$path" ] && [ ! -L "$path" ] && [ "$path" != "$STAGE" ] || continue
     [ -e "$path/state" ] || [ -e "$path/state.present" ] || [ -e "$path/state.absent" ] || rm -rf "$path"
 done

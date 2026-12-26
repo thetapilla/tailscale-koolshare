@@ -73,6 +73,7 @@ elif name=='cp':
 # false, so a status without a key reads as null.
 IDENTITY = '{"_current-profile":"cHJvZmlsZS1kNDBh","_machinekey":"a2V5","profile-d40a":"original-identity-and-current-preferences"}'
 LOGGED_OUT = '{"_current-profile":"cHJvZmlsZS1kNDBh","_machinekey":"a2V5","_profiles":"e30="}'
+SNAPSHOT = IDENTITY.replace("original-identity-and-current-preferences", "snapshot-identity-before-update")
 
 LIFECYCLE = r'''
 ts_stop() {
@@ -108,6 +109,12 @@ class CoreTests(unittest.TestCase):
         backend.BackendTests.setUp(self)
         script = backend.MOCK.replace("    if args[0]=='quote':", CORE_COMMANDS.rstrip())
         script = script.replace("elif name=='cru':pass", "elif name=='cru':pass" + EXTRA_COMMANDS)
+        # Another page saves a retention choice while a reply is delivered.
+        script = script.replace("        body=args[args.index(option)+1]\n", """        body=args[args.index(option)+1]
+        if (root/'save-keep-during-reply').exists():
+            data=read('config.json',{});data['tailscale_core_keep_previous']=(root/'save-keep-during-reply').read_text()
+            write('config.json',data);(root/'save-keep-during-reply').unlink()
+""")
         script = script.replace("elif args[0]=='version':print('1.102.4')", "elif args[0]=='version':print(Path(args[1]).read_text().splitlines()[0].split(':',1)[1])")
         script = script.replace("sample=json.dumps(value)", "current=Path(os.environ['TSKS_ROOT'])/'tailscale/current';value.setdefault('version',json.loads((current/'descriptor.json').read_text())['version']);value.update(read('status-by-core.json',{}).get(os.readlink(current),{}));sample=json.dumps(value)")
         self.command.write_text(script.replace("#!/usr/bin/env python3", "#!" + sys.executable + " -S"))
@@ -172,15 +179,16 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.lifecycle(), [])
         self.assertFalse((self.data / "update.txn").exists())
 
-    def journal(self, phase, had_state="1", enabled="1"):
+    def journal(self, phase, had_state="1", enabled="1", back=False):
+        """An interrupted switch to the new core, or with back from it to the old one."""
         self.make_core(self.newdesc["version"], self.newdesc["build"], self.newdesc["source_commit"])
-        journal = dict(phase=phase, old=self.old, new=self.new, had_state=had_state, enabled=enabled)
+        old, new = (self.new, self.old) if back else (self.old, self.new)
+        journal = dict(phase=phase, old=old, new=new, had_state=had_state, enabled=enabled)
         (self.data / "update.txn").write_text(json.dumps(journal))
-        if phase in ("switched", "committed"):
-            (self.data / "current").unlink()
-            (self.data / "current").symlink_to(self.new)
+        (self.data / "current").unlink()
+        (self.data / "current").symlink_to(new if phase in ("switched", "committed") else old)
         if had_state == "1" and phase != "prepared":
-            (self.data / "update.state").write_text("snapshot-identity-before-update")
+            (self.data / "update.state").write_text(SNAPSHOT)
         self.state.write_text("identity-at-interruption")
 
     def test_verified_update_commits_and_preserves_identity(self):
@@ -295,6 +303,17 @@ class CoreTests(unittest.TestCase):
                 self.shell("ts_lock; ts_core_recover")
                 self.assertEqual(os.readlink(self.data / "current"), self.old)
                 self.assertEqual(self.state.read_text(), IDENTITY)
+
+    def test_a_login_finished_as_the_switch_begins_survives_its_failure(self):
+        # The old daemon saves it on its way out, after the first look.
+        (self.mock / "fail-start-target").write_text(self.new)
+        for state in ("{}", LOGGED_OUT):
+            with self.subTest(state=state):
+                self.state.write_text(state)
+                late = "ts_stop() { [ -e \"$RUN/stopped\" ] || printf %s '" + IDENTITY + "' >\"$STATE\"; touch \"$RUN/stopped\"; }; "
+                self.assertEqual(self.shell(late.replace("touch", ": >") + "ts_lock; ts_core_update", check=False).returncode, 2)
+                self.assertEqual(self.state.read_text(), IDENTITY)
+                (self.run / "stopped").unlink()
 
     def test_an_identity_that_cannot_be_read_stops_the_switch(self):
         # grep is the reader: 2 is its status for a file it cannot read.
@@ -507,6 +526,13 @@ class CoreTests(unittest.TestCase):
         self.assertTrue((self.data / self.old / "tailscale.combined").exists())
         self.assertEqual(self.read("config.json")["tailscale_core_keep_previous"], "0")
 
+    def test_a_choice_saved_while_the_acceptance_is_sent_is_for_the_next_update(self):
+        self.stub_lifecycle()
+        (self.mock / "save-keep-during-reply").write_text("0")
+        self.entry("tailscale_core", "314", "update")
+        self.assertEqual(self.read("config.json")["tailscale_core_keep_previous"], "0")
+        self.assertTrue((self.data / self.old / "tailscale.combined").exists())
+
     def test_a_choice_saved_while_an_update_recovers_stays_the_newer_one(self):
         # Page A's update carries "do not keep". It first recovers an
         # interrupted update, and meanwhile page B saves "keep".
@@ -698,7 +724,7 @@ class CoreTests(unittest.TestCase):
         intact = core.read_text()
         core.write_text("")
         self.assertNotEqual(self.entry("tailscale_core", "566", "check", check=False).returncode, 0)
-        self.assertEqual(json.loads((self.web / "tailscale3_566.json").read_text())["message"], "当前核心无法运行，请重新安装插件")
+        self.assertEqual(json.loads((self.web / "tailscale3_566.json").read_text())["message"], "当前核心无法运行，请先卸载再重新安装插件；设备身份和设置都会保留")
         core.write_text(intact)
         # The reason for a recovery that fails is shown as well.
         (self.data / "update.txn").write_text("invalid JSON")
@@ -714,27 +740,41 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(os.readlink(self.data / "previous"), self.old)
         self.assertIn("无法读取可用存储空间", (self.run / "events.log").read_text())
 
-    def test_a_core_that_cannot_be_started_by_its_names_is_no_core(self):
+    def test_the_names_a_core_is_started_by_are_put_back(self):
+        # They are links to its one program. The other core's program, or
+        # nothing, would leave a core that passes and does not start.
+        self.make_core(self.newdesc["version"], self.newdesc["build"], self.newdesc["source_commit"])
         for name in ("tailscale", "tailscaled"):
             path = self.data / self.old / name
-            for damage in (path.unlink, lambda: path.symlink_to("elsewhere")):
-                damage()
-                self.assertNotEqual(self.shell('ts_core_valid "$DATA/current"', check=False).returncode, 0)
+            for target in (None, "elsewhere", f"../{self.new.split('/')[1]}/tailscale.combined"):
+                path.unlink()
+                if target:
+                    path.symlink_to(target)
+                self.shell('ts_core_valid "$DATA/current"')
+                self.assertEqual(os.readlink(path), "tailscale.combined")
+            # What starts it need not be the link the updater makes, but it is a program.
             path.unlink()
-            path.symlink_to("tailscale.combined")
-        self.shell('ts_core_valid "$DATA/current"')
-        # What starts it need not be the link the updater makes.
-        path.unlink()
-        path.write_text("#!/bin/sh\n")
-        path.chmod(0o755)
-        self.shell('ts_core_valid "$DATA/current"')
+            path.mkdir()
+            self.assertNotEqual(self.shell('ts_core_valid "$DATA/current"', check=False).returncode, 0)
+            path.rmdir()
+            path.write_text("#!/bin/sh\n")
+            self.assertNotEqual(self.shell('ts_core_valid "$DATA/current"', check=False).returncode, 0)
+            path.chmod(0o755)
+            self.shell('ts_core_valid "$DATA/current"')
+            path.unlink()
+
+    def test_an_update_replaces_a_core_that_lost_its_names(self):
+        for name in ("tailscale", "tailscaled"):
+            (self.data / self.old / name).unlink()
+        self.shell("ts_lock; ts_core_update")
+        self.assertEqual((os.readlink(self.data / "current"), os.readlink(self.data / "previous")), (self.new, self.old))
 
     def test_every_core_that_is_refused_says_why(self):
         self.make_core(self.newdesc["version"], self.newdesc["build"], self.newdesc["source_commit"])
         folder = self.data / self.new
         descriptor = (folder / "descriptor.json").read_text()
         for number, (damage, reason) in enumerate((
-                (lambda: (folder / "tailscaled").unlink(), "核心文件不完整，请重新下载核心后重试"),
+                (lambda: (folder / "tailscale.combined").chmod(0o644), "核心文件不完整，请重新下载核心后重试"),
                 (lambda: (folder / "descriptor.json").write_text("{}"), "核心文件不完整，请重新下载核心后重试"),
                 (lambda: (folder / "descriptor.json").write_text(descriptor.replace('"1.104.1"', '"1.104.2"')), "核心无法运行，或版本与发布信息不符"),
                 (lambda: (folder / "descriptor.json").write_text(descriptor.replace(self.newdesc["binary_sha256"], "e" * 64)), "核心文件校验失败，已停止切换；请重新下载核心后重试")), 580):
@@ -744,14 +784,25 @@ class CoreTests(unittest.TestCase):
                 self.assertNotEqual(self.shell(f"ts_lock; ts_core_switch {self.new}", check=False).returncode, 0)
                 self.assertIn(reason, (self.run / "events.log").read_text())
                 (folder / "descriptor.json").write_text(descriptor)
-                if not (folder / "tailscaled").exists():
-                    (folder / "tailscaled").symlink_to("tailscale.combined")
+                (folder / "tailscale.combined").chmod(0o755)
+        # Downloading again repairs the new core, never the one in use.
+        way_out = "请先卸载再重新安装插件；设备身份和设置都会保留"
+        current = self.data / self.old / "tailscale.combined"
+        intact = current.read_text()
+        for number, (damage, reason) in enumerate(((lambda: current.write_text(intact + "bit rot"), "当前核心文件校验失败，已停止切换；" + way_out),
+                                                   (lambda: current.chmod(0o644), "当前核心文件不完整，" + way_out)), 591):
+            damage()
+            self.shell('ts_core_valid "$DATA/current" current', check=False)
+            self.assertNotEqual(self.shell(f"ts_lock; ts_job_begin {number}; ts_core_switch {self.new}", check=False).returncode, 0)
+            self.assertIn(reason, (self.web / f"tailscale3_{number}.log").read_text())
+            current.write_text(intact)
+            current.chmod(0o755)
         # The same version installed from other bytes than the feed offers.
         (self.data / "current").unlink()
         (self.data / "current").symlink_to(self.new)
         self.offer(dict(self.newdesc, binary_sha256="f" * 64))
         self.assertNotEqual(self.entry("tailscale_core", "590", "update", check=False).returncode, 0)
-        self.assertEqual(json.loads((self.web / "tailscale3_590.json").read_text())["message"], "已安装的同版本核心与发布信息不一致，请重新安装插件")
+        self.assertEqual(json.loads((self.web / "tailscale3_590.json").read_text())["message"], "已安装的同版本核心与发布信息不一致，请先卸载再重新安装插件；设备身份和设置都会保留")
 
     def test_startup_failure_rolls_back_core_and_state(self):
         (self.mock / "fail-start-target").write_text(self.new)
@@ -877,7 +928,7 @@ class CoreTests(unittest.TestCase):
                 self.journal(phase)
                 self.shell("ts_lock; ts_core_recover")
                 self.assertEqual(os.readlink(self.data / "current"), self.old)
-                self.assertEqual(self.state.read_text(), "snapshot-identity-before-update")
+                self.assertEqual(self.state.read_text(), SNAPSHOT)
                 self.assertFalse((self.data / "update.txn").exists())
 
     def test_interrupted_committed_finishes_without_undoing_new_identity(self):
@@ -888,6 +939,29 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.state.read_text(), "identity-at-interruption")
         self.assertEqual(self.lifecycle(), [])
         self.assertFalse((self.data / "update.txn").exists())
+
+    def test_an_interruption_after_the_commit_still_deletes_what_the_operation_would_have(self):
+        for back, keep, cores, previous in ((True, "1", [self.old], None), (False, "0", [self.new], None), (False, "1", [self.old, self.new], self.old)):
+            with self.subTest(back=back, keep=keep):
+                self.write("config.json", dict(self.read("config.json"), tailscale_core_keep_previous=keep))
+                self.make_core("1.102.4", "r2", "a" * 40)
+                self.journal("committed", back=back)
+                self.shell("ts_lock; ts_core_recover")
+                self.assertEqual(self.cores(), sorted(core.split("/")[1] for core in cores))
+                self.assertEqual(os.readlink(self.data / "previous") if os.path.lexists(self.data / "previous") else None, previous)
+                self.assertEqual(self.state.read_text(), "identity-at-interruption")
+                self.assertEqual(self.lifecycle(), [])
+                self.assertFalse((self.data / "update.txn").exists())
+
+    def test_a_core_whose_version_is_unknown_is_not_deleted_as_the_newer_one(self):
+        self.journal("committed")
+        (self.data / self.old / "descriptor.json").unlink()
+        self.shell("ts_lock; ts_core_recover")
+        self.assertTrue((self.data / self.old / "tailscale.combined").exists())
+        self.assertEqual(os.readlink(self.data / "previous"), self.old)
+        # Nor is it one to go back to.
+        self.assertNotEqual(self.shell("ts_lock; ts_core_rollback", check=False).returncode, 0)
+        self.assertEqual(os.readlink(self.data / "current"), self.new)
 
     def test_rollback_preserves_identity_created_when_no_original_state_existed(self):
         self.journal("switched", had_state="0")
@@ -910,8 +984,43 @@ class CoreTests(unittest.TestCase):
         self.assertNotEqual(self.shell(stuck + "ts_lock; ts_core_recover", check=False).returncode, 0)
         self.assertTrue((self.data / "update.state").exists())
         self.shell("ts_lock; ts_core_recover")
-        self.assertEqual(self.state.read_text(), "snapshot-identity-before-update")
+        self.assertEqual(self.state.read_text(), SNAPSHOT)
         self.assertFalse((self.data / "update.txn").exists() or (self.data / "update.state").exists())
+
+    def test_a_damaged_backup_never_replaces_the_identity(self):
+        for damaged in (SNAPSHOT[:60], SNAPSHOT[:60] + "\0" * 20, ""):
+            with self.subTest(damaged=damaged):
+                self.journal("backed_up")
+                self.state.write_text(IDENTITY)
+                (self.data / "update.state").write_text(damaged)
+                self.assertNotEqual(self.shell("ts_lock; ts_core_recover", check=False).returncode, 0)
+                self.assertEqual(self.state.read_text(), IDENTITY)
+                self.assertTrue((self.data / "update.txn").exists())
+                self.assertIn("找不到切换核心前保存的连接身份", (self.run / "events.log").read_text())
+
+    def test_a_record_reaches_the_disk_before_its_name_does(self):
+        # And with it the backup it speaks of: after a power loss a record
+        # must neither be empty nor point at half an identity.
+        order = ('sync() { echo sync >>"$RUN/order"; }; cp() { case "$*" in *update.state*) echo backup >>"$RUN/order";; esac; /bin/cp "$@"; }; '
+                 'mv() { case "$*" in *.update.txn.*) echo "record $(sed "s/.*phase\\":\\"//; s/\\".*//" "$2")" >>"$RUN/order";; esac; /bin/mv "$@"; }; ')
+        self.shell(order + "ts_lock; ts_core_update")
+        steps = (self.run / "order").read_text().splitlines()
+        for phase in ("prepared", "backed_up", "switched", "committed"):
+            at = steps.index("record " + phase)
+            self.assertEqual((steps[at - 1], steps[at + 1]), ("sync", "sync"), phase)
+        self.assertLess(steps.index("backup"), steps.index("record backed_up") - 1)
+
+    def test_a_backup_that_cannot_be_deleted_keeps_nothing_down(self):
+        self.journal("switched")
+        stuck = 'rm() { case "$*" in *update.state*) return 1;; esac; /bin/rm "$@"; }; '
+        self.shell(stuck + "ts_lock; ts_core_recover")
+        self.assertEqual(self.lifecycle(), [f"stop {self.new}", f"start {self.old}"])
+        self.assertFalse((self.data / "update.txn").exists())
+
+    def test_a_record_that_was_renamed_counts_whatever_a_flush_reports(self):
+        self.shell("sync() { return 1; }; ts_lock; ts_job_begin 125; ts_core_update")
+        self.assertEqual(os.readlink(self.data / "current"), self.new)
+        self.assertFalse((self.data / "update.txn").exists())
 
     def test_a_switch_that_cannot_be_committed_is_undone_at_once(self):
         # Left alone, the next recovery would put the old identity over
@@ -936,6 +1045,44 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(json.loads((self.web / "tailscale3_122.json").read_text())["state"], "success")
         self.assertFalse((self.data / "update.txn").exists() or (self.data / "update.state").exists())
 
+    def test_a_core_operation_goes_no_further_when_the_recovered_service_does_not_start(self):
+        # Deleting the other core then would take the last one that worked.
+        self.stub_lifecycle()
+        for number, action in ((126, "cleanup"), (127, "check"), (128, "update")):
+            with self.subTest(action=action):
+                self.journal("switched")
+                (self.mock / "fail-start-target").write_text(self.old)
+                self.assertNotEqual(self.entry("tailscale_core", str(number), action, check=False).returncode, 0)
+                job = json.loads((self.web / f"tailscale3_{number}.json").read_text())
+                self.assertEqual((job["state"], job["phase"], job["message"]),
+                                 ("failed", "recovery", "上次核心操作被中断，已恢复原来的核心，但服务没有启动成功：请查看诊断摘要"))
+                self.assertEqual(self.cores(), sorted((self.old.split("/")[1], self.new.split("/")[1])))
+                self.assertFalse((self.data / "update.txn").exists())
+        # It is said once: the next operation runs.
+        (self.mock / "fail-start-target").unlink()
+        self.entry("tailscale_core", "129", "cleanup")
+        self.assertEqual(self.cores(), [self.old.split("/")[1]])
+        # The start's own reason is the one shown.
+        self.journal("switched")
+        lib = self.ks / "scripts/tailscale_core_lib.sh"
+        lib.write_text(lib.read_text() + "\nts_start() { ts_fail 启动失败的原因; return 1; }\n")
+        self.assertNotEqual(self.entry("tailscale_core", "130", "cleanup", check=False).returncode, 0)
+        self.assertEqual(json.loads((self.web / "tailscale3_130.json").read_text())["message"],
+                         "上次核心操作被中断，已恢复原来的核心，但服务没有启动成功：启动失败的原因")
+
+    def test_a_core_switch_keeps_the_minute_task(self):
+        # It is what starts the service again when the old core does not.
+        real = '. "$TSKS_ROOT/scripts/tailscale_core_lib.sh"; ts_start() { return 1; }; ts_lock; '
+        self.assertEqual(backend.BackendTests.shell(self, real + "ts_core_update", check=False).returncode, 2)
+        self.assertEqual(self.calls("cru"), [])
+        self.journal("switched")
+        backend.BackendTests.shell(self, real + "ts_core_recover")
+        self.assertEqual(self.calls("cru"), [])
+        # A service that is off has none to keep.
+        self.write("config.json", dict(self.read("config.json"), tailscale_enable="0"))
+        backend.BackendTests.shell(self, real + "ts_core_update")
+        self.assertEqual(self.calls("cru"), [["d", "tailscale_watchdog"]])
+
     def test_a_failed_switch_says_when_the_old_core_does_not_start_either(self):
         both = "ts_start() { ts_fail 启动失败的原因; return 1; }; "
         self.assertEqual(self.shell(both + "ts_lock; ts_job_begin 123; ts_core_update", check=False).returncode, 2)
@@ -956,7 +1103,7 @@ class CoreTests(unittest.TestCase):
         self.journal("switched")
         self.shell('ID=105; ts_mutation stop')
         self.assertEqual(self.lifecycle(), [f"stop {self.new}", f"start {self.old}", f"stop {self.old}"])
-        self.assertEqual(self.state.read_text(), "snapshot-identity-before-update")
+        self.assertEqual(self.state.read_text(), SNAPSHOT)
         self.assertEqual(self.read("reply.json"), {"accepted": True, "job_id": "105"})
         self.journal("switched")
         self.shell('ts_lock; ts_watchdog_run')

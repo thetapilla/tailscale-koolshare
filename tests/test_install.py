@@ -443,17 +443,18 @@ exec "$2" "$3"'''
         # installer's at all.
         early = self.ks / '.tailscale-install.78'; early.mkdir()
         (early / 'state').write_text('a copy')
-        own = [self.ks / name for name in ('.tailscale-install.backup', '.tailscale-install.2026-12-old')]
+        # Only a process ID, and that with '.1' added once or more, is a name the installer gives.
+        own = [self.ks / ('.tailscale-install.' + name) for name in ('backup', '2026-12-old', '77.2026', '88..', '99.0', '.1', '1.1x')]
         for path in own:
             path.mkdir()
             (path / 'notes').write_text('mine')
-        gone = [self.ks / name for name in ('.tailscale-install.79', '.tailscale-install.79.1')]
+        gone = [self.ks / name for name in ('.tailscale-install.79', '.tailscale-install.79.1', '.tailscale-install.79.1.1')]
         for path in gone:
             path.mkdir()
         self.install()
         self.assertEqual((kept / 'state').read_text(), 'the only copy')
         self.assertEqual((early / 'state').read_text(), 'a copy')
-        self.assertEqual([(path / 'notes').read_text() for path in own], ['mine'] * 2)
+        self.assertEqual([(path / 'notes').read_text() for path in own], ['mine'] * len(own))
         self.assertFalse([path for path in gone if path.exists()])
 
     def test_fresh_install_selects_only_local_arch_and_registers_after_start(self):
@@ -643,6 +644,27 @@ exec "$2" "$3"'''
         self.assertEqual((self.ks / 'tailscale/previous').readlink().as_posix(), 'cores/1.90.2-r1-arm')
         self.assertEqual((self.ks / 'tailscale/current/tailscale.combined').read_bytes(), old)
         self.assertFalse((self.ks / 'tailscale/cores/1.102.4-r1-arm').exists())
+
+    def test_the_names_of_the_installed_core_are_put_back(self):
+        self.installed()
+        core = self.ks / 'tailscale/cores/1.90.2-r1-arm'
+        (core / 'tailscaled').unlink()
+        (core / 'tailscale').unlink(); (core / 'tailscale').symlink_to('../1.88.1-r1-arm/tailscale.combined')
+        self.install()
+        self.assertEqual([os.readlink(core / name) for name in ('tailscale', 'tailscaled')], ['tailscale.combined'] * 2)
+
+    def test_a_damaged_installed_core_is_refused_with_the_way_out(self):
+        self.installed()
+        core = self.ks / 'tailscale/cores/1.90.2-r1-arm'
+        intact = {name: (core / name).read_bytes() for name in ('tailscale.combined', 'descriptor.json')}
+        for name, damage, reason in (('tailscale.combined', binary('arm', b'bit rot'), '核心 SHA-256 校验失败'), ('descriptor.json', b'{}', '核心描述缺少必要字段')):
+            with self.subTest(name=name):
+                (core / name).write_bytes(damage); before = self.tree()
+                # Installing over it cannot repair it; uninstalling first does, and keeps what matters.
+                self.assertIn(f'已安装核心校验失败：{reason}。请先在软件中心卸载本插件，再重新安装；设备身份和设置都会保留', self.install(False).stderr)
+                self.assertEqual(self.tree(), before)
+                self.assertFalse((self.mock / 'lifecycle').exists())
+                (core / name).write_bytes(intact[name])
 
     def test_start_failure_rolls_back_files_dbus_state_and_core_links(self):
         self.installed(); before, tree = self.read('config.json'), self.tree()
