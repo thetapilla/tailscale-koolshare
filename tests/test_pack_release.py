@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import io
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -34,6 +35,11 @@ class ReleasePublicationTests(unittest.TestCase):
                    "url": f"https://github.com/{publish_core.REPO}/releases/download/{self.tag}/tailscale-core_1.102.4_r1_{arch}.tar.gz",
                    "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
             for arch, data in self.archives.items()}
+        self.companions = {
+            "SHA256SUMS": "".join(f'{desc["sha256"]}  {desc["url"].rsplit("/", 1)[1]}\n' for desc in self.descriptors.values()),
+            "build-metadata.json": json.dumps({"schema": 2, "version": "1.102.4", "build": "r1", "source_commit": "a" * 40, "recipe_sha256": "b" * 64})}
+        for name, text in self.companions.items():
+            (self.out / name).write_text(text)
         self.envelopes = {name: copy.deepcopy(self.descriptors)
                           for name in (b"local envelope", b"remote envelope", b"stable envelope")}
         self.releases = {}
@@ -92,6 +98,10 @@ class ReleasePublicationTests(unittest.TestCase):
             self.releases[tag]["draft"] = False
         elif action == "download":
             directory = Path(args[args.index("--dir") + 1])
+            # What was asked for by name, as gh does.
+            asked = {args[i + 1] for i, arg in enumerate(args) if arg == "--pattern"}
+            for name in asked & set(self.companions):
+                (directory / name).write_text(self.companions[name])
             (directory / "manifest.json").write_bytes(self.remote_bytes)
             for arch, desc in self.descriptors.items():
                 (directory / desc["url"].rsplit("/", 1)[1]).write_bytes(self.archives[arch])
@@ -241,6 +251,34 @@ class ReleasePublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "manually remove"):
             publish_core.main()
         self.gh_mock.assert_not_called()
+
+    def test_a_draft_with_any_other_file_is_not_published(self):
+        # Whatever is in the draft becomes public with it.
+        for state in ("uploaded", "starter"):
+            self.releases[self.tag] = self.complete_draft()
+            self.releases[self.tag]["assets"].append({"name": "debug-build.tar.gz", "state": state})
+            with self.assertRaisesRegex(RuntimeError, "debug-build.tar.gz"):
+                publish_core.main()
+            self.gh_mock.assert_not_called()
+
+    def test_companions_of_another_build_are_not_published(self):
+        other = {"SHA256SUMS": self.companions["SHA256SUMS"].replace(self.descriptors["arm"]["sha256"], "0" * 64),
+                 "build-metadata.json": self.companions["build-metadata.json"].replace("b" * 64, "e" * 64)}
+        for name, text in other.items():
+            for draft in (True, False):
+                with self.subTest(name=name, draft=draft):
+                    self.gh_mock.reset_mock()
+                    self.releases = {self.tag: self.complete_draft()} if draft else {}
+                    good = self.companions[name]
+                    if draft:
+                        self.companions[name] = text
+                    else:
+                        (self.out / name).write_text(text)
+                    with self.assertRaisesRegex(ValueError, name):
+                        publish_core.main()
+                    self.assertEqual([call.args[1] for call in self.gh_mock.call_args_list], ["download"] if draft else [])
+                    self.companions[name] = good
+                    (self.out / name).write_text(good)
 
     def test_corrupt_complete_draft_is_not_published(self):
         self.releases[self.tag] = self.complete_draft()

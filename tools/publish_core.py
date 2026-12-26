@@ -113,6 +113,17 @@ def validate_archives(out):
     return descriptors
 
 
+def check_companions(directory, descriptors):
+    """The checksum list and the build record become public with the archives,
+    so both must be those of the signed cores."""
+    sums = {f'{desc["sha256"]}  {desc["url"].rsplit("/", 1)[1]}' for desc in descriptors.values()}
+    if set((directory / "SHA256SUMS").read_text().splitlines()) != sums:
+        raise ValueError("SHA256SUMS does not list the signed archives")
+    metadata = json.loads((directory / "build-metadata.json").read_text())
+    if any(metadata.get(key) != desc[key] for desc in descriptors.values() for key in ("version", "build", "source_commit", "recipe_sha256")):
+        raise ValueError("build-metadata.json describes another build")
+
+
 def readback_assets(descriptors):
     for arch, desc in descriptors.items():
         for attempt in range(3):
@@ -140,15 +151,17 @@ def existing_manifest(release, tag, descriptors):
         same_artifacts(remote, descriptors)
         readback_assets(remote)
         return data
-    names = [desc["url"].rsplit("/", 1)[1] for desc in descriptors.values()]
-    required = {"manifest.json", "SHA256SUMS", "build-metadata.json", *names}
-    uploaded = {asset["name"] for asset in release.get("assets", []) if asset.get("state") == "uploaded"}
-    if not required <= uploaded:
+    required = {"manifest.json", "SHA256SUMS", "build-metadata.json", *(desc["url"].rsplit("/", 1)[1] for desc in descriptors.values())}
+    assets = release.get("assets", [])
+    if not required <= {asset["name"] for asset in assets if asset.get("state") == "uploaded"}:
         raise RuntimeError("existing draft release is incomplete; manually remove the incomplete draft before retrying")
+    # Whatever else it holds would become public with it.
+    if extra := sorted({asset["name"] for asset in assets} - required):
+        raise RuntimeError("existing draft release holds other files, manually remove them before retrying: " + ", ".join(extra))
     # Draft asset URLs are not public. gh authenticates the read-only downloads.
     with tempfile.TemporaryDirectory() as temporary:
         command = ["release", "download", tag, "--dir", temporary]
-        for name in ["manifest.json", *names]:
+        for name in sorted(required):
             command.extend(("--pattern", name))
         gh(*command)
         data = (Path(temporary) / "manifest.json").read_bytes()
@@ -157,6 +170,7 @@ def existing_manifest(release, tag, descriptors):
         for arch, desc in remote.items():
             if not archive_matches(Path(temporary) / desc["url"].rsplit("/", 1)[1], desc):
                 raise ValueError("draft archive differs from signed manifest: " + arch)
+        check_companions(Path(temporary), remote)
     gh("release", "edit", tag, "--draft=false", "--latest=false")
     readback_assets(remote)
     return data
@@ -182,6 +196,7 @@ def main(release_only=False):
     if release is not None:
         envelope = existing_manifest(release, tag, descriptors)
     else:
+        check_companions(out, descriptors)
         assets = [str(out / f'tailscale-core_{desc["version"]}_{desc["build"]}_{arch}.tar.gz') for arch in ARCHES]
         assets += [str(out / name) for name in ("manifest.json", "SHA256SUMS", "build-metadata.json")]
         notes = out / "release-notes.md"
