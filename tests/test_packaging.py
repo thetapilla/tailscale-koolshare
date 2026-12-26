@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from artifact_utils import archive_tree, check_elf
 from build_core import RECIPE, recipe_hash
-from package import PLATFORMS, UNIVERSAL_VALID, build_packages
+from package import PLATFORMS, build_packages
 from release_core import validated_core
 from resolve_core import lock_hash
 
@@ -81,17 +82,22 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual([(edit["old"], edit["new"]) for edit in edits],
                          [("const derpWriteQueueDepth = 32\n", "const derpWriteQueueDepth = 256\n")])
 
+    def test_the_software_center_accepts_every_package_on_its_platform_alone(self):
+        # Since 1.9.57 or so it compares whole words of .valid with its own
+        # name for the platform, and it has none for 64-bit HND models.
+        self.packages()
+        names = {"hnd", "qca", "ipq32", "ipq64", "mtk"}
+        for package in ("universal", *PLATFORMS):
+            with self.subTest(package=package), self.open(package) as archive:
+                words = set(re.split(r"[\s,;|]+", archive.extractfile("tailscaleks/.valid").read().decode().strip()))
+                self.assertEqual(words, names if package == "universal" else {"hnd" if package == "hnd64" else package})
+
     def test_seven_packages_architecture_selection_matches_universal(self):
         self.assertEqual(len(self.packages()), 7)
         self.assertEqual(PLATFORMS["hnd64"], "arm64")
         with self.open("universal") as universal:
-            # The software center's platforms. "hnd64" would make the
-            # installer treat the universal package as the 64-bit HND one.
-            self.assertEqual(universal.extractfile("tailscaleks/.valid").read().decode().splitlines(), list(UNIVERSAL_VALID))
-            self.assertNotIn("hnd64", UNIVERSAL_VALID)
             for platform, arch in PLATFORMS.items():
                 with self.open(platform) as single:
-                    self.assertEqual(single.extractfile("tailscaleks/.valid").read().decode(), platform + "\n")
                     for name in ("tailscale.combined", "tsks-helper", "descriptor.json"):
                         path = f"tailscaleks/payload/{arch}/{name}"
                         self.assertEqual(single.extractfile(path).read(), universal.extractfile(path).read())

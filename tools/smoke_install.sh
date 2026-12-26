@@ -98,6 +98,7 @@ prepare() {
 install() {
     case_root=$1
     pkg=$case_root/package/$module
+    accepted "$pkg"
     # Match the software-center's textual package guard before invocation.
     ! grep -q 'detect_package\|ks_tar_install' "$pkg/install.sh" || fail 'host package guard rejected installer'
     if ! env PATH="$base/commands" TSKS_ROOT="$case_root/koolshare" \
@@ -118,11 +119,19 @@ install() {
     [ "$mode" != missing-od ] || fail 'older archive unexpectedly installed without od'
     ! grep -q 'not found' "$case_root/install.log" || { cat "$case_root/install.log"; fail 'installer swallowed a missing-command error'; }
 }
+# The software center's check of a package before it runs the installer, as of
+# 1.9.67: one word of .valid is its name for the platform. It has no name for
+# 64-bit HND models.
+accepted() {
+    case $platform in hnd64) host=hnd;; *) host=$platform;; esac
+    tr -s ' \t,;|' '\n\n\n\n\n' <"$1/.valid" | grep -qxF "$host" || fail "the software center refuses this package for $host"
+}
 # An installation the installer must refuse: $3 is the exit status, $4 a
 # phrase of the message.
 refused() {
     case_root=$1
     pkg=$case_root/package/$module
+    accepted "$pkg"
     set +e
     env PATH="$base/commands" TSKS_ROOT="$case_root/koolshare" \
         TSKS_RUN="$case_root/run" TSKS_WEB="$case_root/web" TSKS_PROC="$case_root/proc" \

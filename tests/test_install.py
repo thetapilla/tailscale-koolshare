@@ -726,7 +726,9 @@ exec "$2" "$3"'''
         self.assertNotIn('tailscale_version', self.read('config.json'))
 
     def hnd64_package(self):
-        (self.pkg / '.valid').write_text('hnd64\n')
+        # Its mark is the software center's name for the platform, as in the
+        # 32-bit package; only what it holds tells the two apart.
+        (self.pkg / '.valid').write_text('hnd\n')
         shutil.rmtree(self.pkg / 'payload/arm')
         self.checksums()
 

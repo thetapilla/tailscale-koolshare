@@ -13,9 +13,10 @@ from prepare_bundle import bundle_identity
 
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = {"hnd": "arm", "hnd64": "arm64", "qca": "arm", "ipq32": "arm", "ipq64": "arm64", "mtk": "arm64"}
-# The software center's platforms. hnd64 is not one: the software center accepts
-# that package on HND models because it matches "hnd" as a substring, and the
-# installer reads the exact name as the 64-bit HND package.
+# .valid holds the software center's own names of the platforms a package is
+# for. hnd64 is none of them: it compares whole words, as of 1.9.67, and
+# refused a package that said so. The installer tells the 64-bit HND package
+# by the programs it holds.
 UNIVERSAL_VALID = ("hnd", "qca", "ipq32", "ipq64", "mtk")
 HOST_INSTALLER_BLOCKED_TEXT = (b"detect_package", b"ks_tar_install")
 
@@ -94,7 +95,7 @@ def build_packages(root, out, public_key=None, helper=None):
         check_host_installer(stage / "install.sh")
         stamp_ui(stage, version)
         (stage / "version").write_text(version + "\n")
-        valid = list(UNIVERSAL_VALID) if platform == "universal" else [platform]
+        valid = UNIVERSAL_VALID if platform == "universal" else ("hnd",) if platform == "hnd64" else (platform,)
         (stage / ".valid").write_text("\n".join(valid) + "\n")
         shutil.copyfile(public_key, stage / "release.pub")
         shutil.copyfile(manifest, stage / "release.json")

@@ -104,16 +104,16 @@ platform() {
         RT-AX89X) PLATFORM=qca; ARCH=arm;;
         *) PLATFORM=hnd; ARCH=arm;;
     esac
-    if [ "$PLATFORM" = hnd ] && grep -qx hnd64 "$PKG/.valid"; then
-        # Check before running any packaged program: the shell runs a binary
-        # the kernel cannot execute as a script.
-        machine_64 || fail '这个安装包使用 64 位程序，本机的 Linux 内核是 32 位，不能运行；请改用 _hnd 安装包'
-        ARCH=arm64
-    else
-        grep -qx "$PLATFORM" "$PKG/.valid" || fail '安装包与固件平台不匹配'
-        # The universal package keeps an installed 64-bit core on an HND
-        # model, so it never switches architectures there.
-        if [ "$PLATFORM" = hnd ] && [ -d "$PKG/payload/arm64" ] && [ "$(installed_arch)" = arm64 ] && machine_64; then
+    grep -qx "$PLATFORM" "$PKG/.valid" || fail '安装包与固件平台不匹配'
+    if [ "$PLATFORM" = hnd ] && [ -d "$PKG/payload/arm64" ]; then
+        if [ ! -d "$PKG/payload/arm" ]; then
+            # The _hnd64 package. Check before running any packaged program:
+            # the shell runs a binary the kernel cannot execute as a script.
+            machine_64 || fail '这个安装包使用 64 位程序，本机的 Linux 内核是 32 位，不能运行；请改用 _hnd 安装包'
+            ARCH=arm64
+        elif [ "$(installed_arch)" = arm64 ] && machine_64; then
+            # The universal package keeps an installed 64-bit core on an HND
+            # model, so it never switches architectures there.
             ARCH=arm64
         fi
     fi

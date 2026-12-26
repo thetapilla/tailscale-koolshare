@@ -513,10 +513,10 @@ https://github.com/thetapilla/tailscale-koolshare/releases/download/core-v<VERSI
 
 安装包只有一个 `tailscaleks/` 根目录，包含插件文件、版本、公钥、签名的核心清单、`manifest.sha256` 和 `payload/<arch>/`。每种架构的 payload 包含核心、辅助程序和描述符。通用包包含两种架构和五个平台标记，平台包只含对应的架构；安装器只安装所选的架构。
 
-`.valid` 列出安装包适用的平台。软件中心用 `grep -E <平台>` 做子串匹配，HND 机型的平台名是 `hnd`，所以 `_hnd64` 包的标记 `hnd64` 也能通过软件中心的检查。安装器按整行匹配：
+`.valid` 列出安装包适用的平台，只能写软件中心自己的平台名：`hnd`、`qca`、`ipq32`、`ipq64`、`mtk`。软件中心 1.9.67 拿整个词和本机的平台名比较（`hnd_v7`、`hnd_v8` 算 `hnd`），早期版本只查子串。它没有 64 位 HND 的平台名，所以 `_hnd64` 包也写 `hnd`，安装器按包里的程序来区分：
 
-- HND 机型遇到 `hnd64` 标记，先用 `uname -m` 确认 Linux 内核是 `aarch64`，再执行包里的任何程序，否则拒绝安装。BusyBox ash 遇到内核无法执行的程序会把它当脚本运行，所以这一步不能靠试运行。之后选 `arm64`。
-- 通用包不带 `hnd64` 标记。它在 HND 机型上沿用已装核心的架构：`DATA/current` 指向 `*-arm64` 且内核是 `aarch64` 时选 `arm64`，其余情况选 `arm`，所以不会触发换架构。
+- HND 机型上，包里只有 `payload/arm64` 时就是 `_hnd64` 包：先用 `uname -m` 确认 Linux 内核是 `aarch64`，再执行包里的任何程序，否则拒绝安装。BusyBox ash 遇到内核无法执行的程序会把它当脚本运行，所以这一步不能靠试运行。之后选 `arm64`。
+- 通用包两种架构都有。它在 HND 机型上沿用已装核心的架构：`DATA/current` 指向 `*-arm64` 且内核是 `aarch64` 时选 `arm64`，其余情况选 `arm`，所以不会触发换架构。
 - `_hnd` 或通用包在 `aarch64` 内核上装 `arm` 核心时，安装日志提示可以改用 `_hnd64`。
 
 ### 换架构
