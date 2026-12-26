@@ -471,7 +471,7 @@ test('disabled service is explained without treating an absent daemon as a conne
         online: null, error: 'local_api_unavailable' }));
     assert.equal(h.nodes.daemon_state.textContent, '未启用');
     assert.equal(h.nodes.connection_notice.textContent, '');
-    assert.equal(h.nodes.watchdog_recovery.textContent, '没有');
+    assert.equal(h.nodes.watchdog_recovery.textContent, '无记录');
  h.advance(5000);
     h.reply(h.next('tailscale_fettle'), h.status({ backend_state: 'Unavailable', error: 'local_api_unavailable' }));
     assert.equal(h.nodes.daemon_state.textContent, '暂时无法读取');
@@ -1444,8 +1444,8 @@ test('the task line names the task, its state and why it failed, and opens the l
     assert.deepEqual([h.nodes.job_state.textContent, h.nodes.job_message.textContent], ['正在处理…', '']);
     h.finishJob(reach(h, 'tailscale_job'), 'running', { phase: 'checking', message: '正在检查核心更新' });
     assert.equal(h.nodes.job_message.textContent, '正在检查核心更新');
-    h.finishJob(reach(h, 'tailscale_job'), 'failed', { message: '从 GitHub 和镜像下载均失败' });
-    assert.deepEqual([h.nodes.job_state.textContent, h.nodes.job_message.textContent], ['操作失败', '从 GitHub 和镜像下载均失败']);
+    h.finishJob(reach(h, 'tailscale_job'), 'failed', { message: '下载失败：GitHub 连接超时，镜像连接被重置。请检查网络后重试' });
+    assert.deepEqual([h.nodes.job_state.textContent, h.nodes.job_message.textContent], ['操作失败', '下载失败：GitHub 连接超时，镜像连接被重置。请检查网络后重试']);
     assert.deepEqual(shownPanes(h), ['share']);
     h.click('show_log');
     assert.deepEqual(shownPanes(h), ['log']);

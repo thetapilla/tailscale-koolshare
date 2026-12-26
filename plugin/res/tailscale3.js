@@ -116,7 +116,7 @@
     function recoveryTime(value) {
         var stamp = plain(value), date;
         function two(part) { return part < 10 ? '0' + part : String(part); }
-        if (!stamp || stamp === '0') { return '没有'; }
+        if (!stamp || stamp === '0') { return '无记录'; }
         if (!/^[0-9]{1,11}$/.test(stamp)) { return '时间不可用'; }
         date = new Date(Number(stamp) * 1000);
         if (isNaN(date.getTime())) { return '时间不可用'; }
