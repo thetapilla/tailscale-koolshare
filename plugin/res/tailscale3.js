@@ -1018,7 +1018,7 @@
             }
         });
         bind('core_rollback', 'click', function () {
-            if (!busy && canRollback && statusGood && ask('回退核心可能短暂中断 Tailscale 连接。是否继续？')) { action('tailscale_core', ['rollback'], '回退核心'); }
+            if (!busy && canRollback && statusGood && ask('回退核心可能短暂中断 Tailscale 连接。回退成功后将删除现在的核心，需要时可以重新更新。是否继续？')) { action('tailscale_core', ['rollback'], '回退核心'); }
         });
         bind('core_cleanup', 'click', function () {
             if (!busy && canCleanup && statusGood && ask('将删除当前核心以外的所有旧版核心，之后无法回退。是否继续？')) { action('tailscale_core', ['cleanup'], '清理旧版核心'); }

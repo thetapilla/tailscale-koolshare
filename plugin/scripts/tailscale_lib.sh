@@ -1908,6 +1908,9 @@ ts_status_json() {
         . "$KSROOT/scripts/tailscale_core_lib.sh"
         current_target=$(ts_core_target "$DATA/current") || current_target=
         [ -z "$current_target" ] || ! ts_core_stale "$current_target" || cleanup=true
+        # Until 3.7.0 a rollback left the newer core as the previous one.
+        [ ! -x "$DATA/previous/tailscaled" ] ||
+            ! ts_core_older "$previous" "$previous_build" "$installed" "$installed_build" || rollback=true
     fi
     # An unreadable preference keeps the old core: never delete on doubt.
     keep=$(ts_read_bool tailscale_core_keep_previous 1) || keep=1
@@ -1925,7 +1928,6 @@ ts_status_json() {
     # A nonempty offer with update_available=false means the exact current
     # target. Hide an invalid/uncomparable cache rather than label it equal.
     [ -n "$offered_target" ] || { available=; available_build=; }
-    [ ! -x "$DATA/previous/tailscaled" ] || [ "$(readlink "$DATA/previous")" = "$(readlink "$DATA/current")" ] || rollback=true
     NOW=$(ts_now); ts_watch_read
     local last=
     [ "$WD_LAST" = 0 ] || last=$WD_LAST

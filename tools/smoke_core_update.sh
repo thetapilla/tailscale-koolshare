@@ -197,15 +197,17 @@ printf 'PASS %s: enabled %s-%s -> %s-%s applies configured DNS/routes and preser
 
 ts_cli set --accept-dns=false --advertise-routes=
 ts_core_rollback || fail 'manual rollback failed'
-check_committed "$old" "$new"
+check_committed "$old" ''
+[ ! -e "$DATA/$new" ] && [ ! -L "$DATA/previous" ] || fail 'the newer core stayed after a rollback'
 check_live "$old_version"
 check_preferences
-printf 'PASS %s: enabled manual rollback restores configured DNS/routes on the previous real daemon\n' "$arch"
+printf 'PASS %s: enabled manual rollback restores configured DNS/routes on the previous real daemon and deletes the newer core\n' "$arch"
 
 ts_cli set --accept-dns=false --advertise-routes=
 ts_stop
 ! ts_pid_alive || fail 'daemon survived explicit stop'
 printf '0' >"$TSKS_SMOKE_CONFIG/tailscale_enable"
+prepare_core /candidate
 before=$("$HELPER" sha256 "$STATE")
 ts_core_switch "$new" || fail 'disabled update failed'
 check_committed "$new" "$old"

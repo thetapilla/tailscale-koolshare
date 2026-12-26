@@ -1077,6 +1077,13 @@ test('an update carries the retention choice its prompt described', () => {
     assert.deepEqual(kept.next('tailscale_core').body.params, ['update', '1']);
 });
 
+test('going back says that the newer core is deleted', () => {
+    const h = harness(); h.boot();
+    h.click('core_rollback');
+    assert.equal(h.confirmations[0], '回退核心可能短暂中断 Tailscale 连接。回退成功后将删除现在的核心，需要时可以重新更新。是否继续？');
+    assert.deepEqual(h.next('tailscale_core').body.params, ['rollback']);
+});
+
 test('cleanup is confirmed, runs as one core task, and is unavailable when nothing can be removed', () => {
     const h = harness(); h.boot();
     h.click('core_cleanup');

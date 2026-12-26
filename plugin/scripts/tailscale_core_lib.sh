@@ -26,6 +26,20 @@ ts_core_valid() {
         ts_fail '核心无法运行，或版本与发布信息不符'; return 1;
     }
 }
+# True when the core VERSION BUILD is older than the core VERSION2 BUILD2. A
+# build without a number, such as "legacy", comes before r1.
+ts_core_older() {
+    local IFS=. build="${2#r}" build2="${4#r}"
+    case $build in ''|*[!0-9]*) build=0;; esac
+    case $build2 in ''|*[!0-9]*) build2=0;; esac
+    case $1$3 in *[!0-9.]*) return 1;; esac
+    set -- $1 $build $3 $build2
+    [ "$#" = 8 ] || return 1
+    [ "$1" = "$5" ] || { [ "$1" -lt "$5" ]; return; }
+    [ "$2" = "$6" ] || { [ "$2" -lt "$6" ]; return; }
+    [ "$3" = "$7" ] || { [ "$3" -lt "$7" ]; return; }
+    [ "$4" -lt "$8" ]
+}
 # True when a core other than TARGET still occupies storage.
 ts_core_stale() {
     local dir
@@ -401,11 +415,18 @@ ts_core_cleanup() {
     if [ "$CORE_PRUNED" = 0 ]; then ts_job_log '没有可清理的旧版核心'
     else ts_job_log "已删除 $CORE_PRUNED 个旧版核心，仅保留当前核心"; fi
 }
+# Undoes an update: goes back to the older core, then deletes the newer one.
 ts_core_rollback() {
-    local target
-    target=$(ts_core_target "$DATA/previous") && [ "$target" != "$(readlink "$DATA/current")" ] ||
+    local target version= build= current= current_build=
+    target=$(ts_core_target "$DATA/previous") &&
+        ts_vars @"$DATA/previous/descriptor.json" version=version build=build \
+            @"$DATA/current/descriptor.json" current=version current_build=build &&
+        ts_core_older "$version" "$build" "$current" "$current_build" ||
         { ts_fail '没有可回退的上一核心'; return 1; }
     # Snapshot the current state in this transaction; never replay old backup
     # state merely because a user requested a later manual rollback.
-    ts_core_switch "$target"
+    ts_core_switch "$target" || return $?
+    # The rollback has succeeded, whether or not this does.
+    if ts_core_prune all; then ts_job_log '已删除回退前的核心；需要时可以重新更新'
+    else ts_job_log '回退前的核心未能全部删除，可稍后使用「清理旧版核心」重试'; fi
 }

@@ -792,9 +792,63 @@ class CoreTests(unittest.TestCase):
         (self.data / "update.state").write_text("unrelated-old-backup")
         self.shell("ts_lock; ts_core_rollback")
         self.assertEqual(os.readlink(self.data / "current"), self.old)
-        self.assertEqual(os.readlink(self.data / "previous"), self.new)
         self.assertEqual(self.state.read_text(), IDENTITY.replace("original", "recent"))
         self.assertFalse((self.data / "update.state").exists())
+
+    def test_a_rollback_undoes_the_update_and_deletes_the_newer_core(self):
+        self.stub_lifecycle()
+        self.entry("tailscale_core", "330", "update")
+        self.entry("tailscale_core", "331", "rollback")
+        self.assertEqual(os.readlink(self.data / "current"), self.old)
+        self.assertFalse(os.path.lexists(self.data / "previous"))
+        self.assertEqual(self.cores(), [self.old.split("/")[1]])
+        self.assertEqual(self.lifecycle()[-2:], [f"stop {self.new}", f"start {self.old}"])
+        self.assertEqual(self.state.read_text(), IDENTITY)
+        self.assertEqual(json.loads((self.web / "tailscale3_331.json").read_text())["state"], "success")
+        self.assertIn("已删除回退前的核心", (self.web / "tailscale3_331.log").read_text())
+        status = json.loads(self.entry("tailscale_fettle").stdout)["core"]
+        self.assertEqual((status["can_rollback"], status["can_cleanup"], status["update_available"]), (False, False, True))
+        # Updating brings the newer core back, and with it the way back.
+        self.entry("tailscale_core", "332", "update")
+        self.assertEqual((os.readlink(self.data / "current"), os.readlink(self.data / "previous")), (self.new, self.old))
+
+    def test_a_rollback_that_fails_deletes_nothing(self):
+        self.stub_lifecycle()
+        self.entry("tailscale_core", "333", "update")
+        (self.mock / "fail-start-target").write_text(self.old)
+        self.assertEqual(self.entry("tailscale_core", "334", "rollback", check=False).returncode, 2)
+        self.assertEqual((os.readlink(self.data / "current"), os.readlink(self.data / "previous")), (self.new, self.old))
+        self.assertEqual(self.cores(), sorted((self.old.split("/")[1], self.new.split("/")[1])))
+        self.assertEqual(json.loads((self.web / "tailscale3_334.json").read_text())["state"], "rolled_back")
+
+    def test_a_newer_core_that_cannot_be_deleted_does_not_fail_the_rollback(self):
+        self.shell("ts_lock; ts_core_update")
+        self.shell('rm() { case "$*" in *cores/*) return 1;; esac; /bin/rm "$@"; }; ts_lock; ts_core_rollback')
+        self.assertEqual(os.readlink(self.data / "current"), self.old)
+        self.assertIn("回退前的核心未能全部删除，可稍后使用「清理旧版核心」重试", (self.run / "events.log").read_text())
+        status = json.loads(self.entry("tailscale_fettle").stdout)["core"]
+        self.assertEqual((status["can_rollback"], status["can_cleanup"]), (False, True))
+
+    def test_only_an_older_core_is_one_to_go_back_to(self):
+        cases = (("1.104.1 r1", "1.104.1 r2", True), ("1.104.1 r2", "1.104.1 r1", False), ("1.104.1 r2", "1.104.1 r2", False),
+                 ("1.104.1 r2", "1.104.1 r10", True), ("1.104.1 r10", "1.104.1 r2", False),
+                 ("1.104.9 r3", "1.104.10 r1", True), ("1.104.10 r1", "1.104.9 r3", False),
+                 ("1.98.4 r9", "1.102.4 r1", True), ("1.102.4 r1", "1.98.4 r9", False),
+                 ("1.102.4 r1", "2.0.0 r1", True), ("2.0.0 r1", "1.102.4 r1", False),
+                 ("1.104.1 legacy", "1.104.1 r1", True), ("1.104.1 r1", "1.104.1 legacy", False), ("1.104.1 ''", "1.104.1 r1", True),
+                 # Without both versions there is no telling.
+                 ("'' ''", "1.104.1 r1", False), ("1.104.1 r1", "'' ''", False), ("'1.*' r1", "1.104.1 r1", False))
+        script = "; ".join(f"ts_core_older {core} {than} && echo yes || echo no" for core, than, _ in cases)
+        answers = self.shell(script).stdout.split()
+        self.assertEqual([(core, than, answer == "yes") for (core, than, _), answer in zip(cases, answers, strict=True)], list(cases))
+        # Until 3.7.0 a rollback left the newer core as the previous one.
+        newer = self.make_core("1.104.1", "r1", "9" * 40)
+        (self.data / "previous").symlink_to(newer)
+        status = json.loads(self.entry("tailscale_fettle").stdout)["core"]
+        self.assertEqual((status["previous"], status["can_rollback"], status["can_cleanup"]), ("1.104.1", False, True))
+        self.assertNotEqual(self.entry("tailscale_core", "340", "rollback", check=False).returncode, 0)
+        self.assertEqual(json.loads((self.web / "tailscale3_340.json").read_text())["message"], "没有可回退的上一核心")
+        self.assertEqual((os.readlink(self.data / "current"), os.readlink(self.data / "previous")), (self.old, newer))
 
     def test_interrupted_prepared_phase_does_not_restore_uncommitted_backup(self):
         self.journal("prepared")
