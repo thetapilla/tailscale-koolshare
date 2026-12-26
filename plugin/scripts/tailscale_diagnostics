@@ -48,6 +48,15 @@ case $relay_core in ''|null) if [ "$relay_listening" = false ]; then relay_core=
 case $relay_listening in true) relay_listening=是;; false) relay_listening=否;; *) relay_listening=未知;; esac
 case $relay_sessions in ''|null) relay_sessions=未知;; esac
 ts_job_log "对等中继：${relay}，端口 ${relay_port}；核心的中继端口：${relay_core}，正在监听：${relay_listening}，会话数：${relay_sessions}"
+# What the running daemon does, not what the next start will make it do.
+environ=
+if ! ts_pid_alive; then ts_job_log '日志上传：服务没有运行'
+elif ! environ=$(tr '\000' '\n' 2>/dev/null <"$TSKS_PROC/$(cat "$RUN/tailscaled.pid")/environ") || [ -z "$environ" ]; then ts_job_log '日志上传：未知'
+elif printf '%s\n' "$environ" | grep -qx 'TS_NO_LOGS_NO_SUPPORT=true'; then ts_job_log '日志上传：关闭'
+else
+    ts_logs_read
+    ts_job_log "日志上传：开启${LOGS_STATE:+，这个 Tailnet 要求上传}"
+fi
 ts_job_log "系统运行时间（秒）：$(awk '{print int($1)}' "$TSKS_PROC/uptime")"
 ts_job_log "可用内存：$(awk '/^MemAvailable:/ {print $2 " KiB"}' "$TSKS_PROC/meminfo")"
 ts_job_log "JFFS 可用空间：$(df -Pk "$DATA" | awk 'END {print $4 " KiB"}')"

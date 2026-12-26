@@ -28,6 +28,18 @@ def check_host_installer(path):
             raise ValueError("software-center installer guard rejects text: " + token.decode())
 
 
+def check_tracked(root):
+    """Package what Git tracks and nothing else: what Finder or an editor left
+    in the plugin's folders would be installed on every router."""
+    if not (root / ".git").exists():
+        return
+    listed = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--", "plugin"]).decode()
+    files = {path.relative_to(root).as_posix() for path in (root / "plugin").rglob("*") if not path.is_dir()}
+    stray = sorted(files - set(listed.split("\0")))
+    if stray:
+        raise ValueError("Git does not track: " + ", ".join(stray))
+
+
 def stamp_ui(stage, version):
     """Refresh browser caches when a same-version package changes its script."""
     page = stage / f"webs/Module_{MODULE}.asp"
@@ -46,6 +58,7 @@ def build_packages(root, out, public_key=None, helper=None):
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("invalid plugin version")
     check_host_installer(root / "plugin/install.sh")
+    check_tracked(root)
     if any(path.is_symlink() for path in (root / "plugin").rglob("*")):
         raise ValueError("plugin package symlinks are not accepted by the installer")
     public_key = Path(public_key or root / "plugin/release.pub")

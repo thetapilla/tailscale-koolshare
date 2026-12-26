@@ -9,18 +9,19 @@ KSROOT=${TSKS_ROOT:-/koolshare}
 RUN=${TSKS_RUN:-/tmp/tailscale3}
 DATA=$KSROOT/tailscale
 STATE=$KSROOT/configs/tailscale/tailscaled.state
-# Software-center identity. Versions up to 3.3.0 registered as "tailscale", the
-# name of the marketplace plugin, which let the software center offer that
-# different plugin as an update. Settings and paths keep their names.
+# Software-center identity. The marketplace plugin, and this one up to 3.3.0,
+# registered as "tailscale": see refuse_marketplace. Settings and paths keep
+# that name.
 MODULE=tailscaleks
+# A run that a power loss cut short leaves its stage behind, and a backup that
+# could not be put back completely is kept on purpose. Reuse neither.
 STAGE=$KSROOT/.tailscale-install.$$
+while [ -e "$STAGE" ] || [ -L "$STAGE" ]; do STAGE=$STAGE.1; done
 TOUCHED=0
 COMMITTED=0
 LOCKED=0
 STOPPED=0
 NEW_CORE=
-OLD_CORE=
-OLD_KIND=none
 SWITCH_FROM=
 REMOVED_CORES=0
 REGISTERED=0
@@ -34,8 +35,12 @@ machine_64() { [ "$(uname -m 2>/dev/null)" = aarch64 ]; }
 # runs the installer, and its install flag after exit status 1: the plugin
 # would vanish from the installed list while it is still installed.
 remember_registration() {
+    local flag
     which dbus >/dev/null 2>&1 || return 0
-    [ -n "$(dbus get "softcenter_module_${MODULE}_install" 2>/dev/null)" ] || return 0
+    # One that cannot be read counts as registered: taken for a fresh
+    # installation, a failure would cost the plugin its place in the list.
+    flag=$(dbus get "softcenter_module_${MODULE}_install" 2>/dev/null) || flag=unknown
+    [ -n "$flag" ] || return 0
     REGISTERED=1
     OLD_VERSION=$(dbus get tailscale_version 2>/dev/null) || OLD_VERSION=
 }
@@ -58,7 +63,7 @@ check_package_paths() {
 
 check_package() {
     "$VERIFIED_HELPER" check-tree "$PKG" || fail '安装包文件校验失败'
-    [ "$(cat "$PKG/version")" = 3.6.0 ] || fail '插件版本无效'
+    [ "$(cat "$PKG/version")" = 3.7.0 ] || fail '插件版本无效'
 }
 
 verify_helper() {
@@ -117,10 +122,19 @@ platform() {
     VERIFIED_HELPER=$PAYLOAD/tsks-helper
 }
 
+# The marketplace plugin shares this one's paths and settings but not their
+# meaning, so it is never taken over. Its own uninstallation clears them and
+# keeps the identity. Call before any packaged program runs.
+refuse_marketplace() {
+    local registered
+    registered=$(dbus get softcenter_module_tailscale_install) || fail '无法读取软件中心的登记，没有做任何改动'
+    [ -z "$registered" ] || fail '检测到插件市场的 Tailscale 插件，或本插件 3.3.0 及更早的版本。请先在它的页面停用，再到软件中心卸载，然后安装本插件。设备身份会保留，不用重新登录；设置要重新填写。没有做任何改动。'
+}
+
 space_preflight() {
     local path rel size total=0 available memory
-    # Copies stay on JFFS. Count only selected payload, regular-file backups,
-    # and the adopted/fresh core; retain 8 MiB beyond the full transaction.
+    # Copies stay on JFFS. Count only selected payload, regular-file backups
+    # and a fresh core; retain 8 MiB beyond the full transaction.
     for path in "$PKG"/scripts/tailscale_* "$PKG"/init.d/*tailscale.sh "$PKG/webs/Module_$MODULE.asp" "$PKG/res/icon-$MODULE.png" "$PKG"/res/tailscale3.js "$PKG"/res/LICENSE*; do
         [ -f "$path" ] || continue
         size=$(wc -c <"$path" | tr -d ' '); total=$((total + size + 4096))
@@ -132,7 +146,7 @@ space_preflight() {
     for path in "$PAYLOAD/tsks-helper" "$PKG/uninstall.sh" "$PKG/release.pub"; do
         size=$(wc -c <"$path" | tr -d ' '); total=$((total + size + 4096))
     done
-    for path in "$KSROOT/bin/tsks-helper" "$KSROOT/bin/tailscale" "$KSROOT/bin/tailscaled" "$KSROOT/bin/tailscale.combined" "$KSROOT/scripts/uninstall_$MODULE.sh" "$KSROOT/scripts/uninstall_tailscale.sh" "$KSROOT/webs/Module_tailscale.asp" "$KSROOT/res/icon-tailscale.png" "$DATA/release.pub" "$STATE"; do
+    for path in "$KSROOT/bin/tsks-helper" "$KSROOT/bin/tailscale" "$KSROOT/bin/tailscaled" "$KSROOT/scripts/uninstall_$MODULE.sh" "$KSROOT/scripts/tailscale_tsnets" "$DATA/release.pub" "$STATE"; do
         if [ -f "$path" ] && [ ! -L "$path" ]; then
             size=$(wc -c <"$path" | tr -d ' '); total=$((total + size + 4096))
         fi
@@ -140,9 +154,7 @@ space_preflight() {
     # Switching architectures installs the bundled core. The cores it replaces
     # still count: they are deleted only after this check.
     if [ ! -L "$DATA/current" ] || [ -n "$SWITCH_FROM" ]; then
-        path=$PAYLOAD/tailscale.combined
-        [ -n "$SWITCH_FROM" ] || [ ! -f "$KSROOT/bin/tailscale.combined" ] || path=$KSROOT/bin/tailscale.combined
-        size=$(wc -c <"$path" | tr -d ' '); total=$((total + size + 4096))
+        size=$(wc -c <"$PAYLOAD/tailscale.combined" | tr -d ' '); total=$((total + size + 4096))
     fi
     available=$(df -Pk "$KSROOT" | awk 'NR>1 {space=$4} END {print space}')
     case $available in ''|*[!0-9]*) fail '无法读取剩余存储空间';; esac
@@ -200,55 +212,32 @@ verify_bundled() {
     CORE_VERSION=$version CORE_BUILD=$build
 }
 
-legacy_pid_matches() {
-    local cmd=$1
-    [ -r "$cmd" ] || return 1
-    tr '\000' '\n' <"$cmd" | awk -v state="$STATE" -v binary="$KSROOT/bin/tailscaled" -v combined="$KSROOT/bin/tailscale.combined" '
-        $0==binary || $0==combined || $0=="tailscaled" {exe=1}
-        $0=="--state="state || $0=="-state="state || ((prev=="--state" || prev=="-state") && $0==state) {matched=1}
-        {prev=$0} END {exit !(exe&&matched)}'
-}
-
-legacy_running() {
-    local file
-    for file in "${TSKS_PROC:-/proc}"/[0-9]*/cmdline; do
-        legacy_pid_matches "$file" && return 0
-    done
-    return 1
-}
-
-# Sets SWITCH_FROM to the architecture of the installed core, or of the
-# marketplace plugin's core, when this package installs the other one.
+# Sets SWITCH_FROM to the architecture of the installed core when this package
+# installs the other one.
 detect_switch() {
     local target arch enable other=arm
     [ "$ARCH" = arm ] && other=arm64
     SWITCH_FROM=
     [ ! -L "$DATA" ] && [ ! -L "$DATA/cores" ] || fail '核心目录不能使用外部符号链接'
-    if [ -L "$DATA/current" ]; then
-        target=$(readlink "$DATA/current")
-        core_link_ok "$target" || fail '已安装核心目录结构无效'
-        arch=$("$VERIFIED_HELPER" json-get "$DATA/$target/descriptor.json" arch) || fail '已安装核心校验失败：核心描述缺少必要字段'
-        # Only a core that really is the other architecture is replaced.
-        [ "$arch" = "$(installed_arch)" ] || fail '已安装核心校验失败：核心目录与描述中的架构不一致'
-        case $arch in
-            "$ARCH") ;;
-            "$other") SWITCH_FROM=$other;;
-            *) fail '已安装核心校验失败：核心描述中的架构无效';;
-        esac
-        [ -z "$SWITCH_FROM" ] || elf_ok "$DATA/$target/tailscale.combined" "$other" || fail '已安装核心校验失败：核心 ELF 格式或架构不匹配'
-    elif [ -e "$DATA/current" ]; then
-        fail '现有核心目录结构无法安全迁移'
-    elif [ -f "$KSROOT/bin/tailscale.combined" ] && [ ! -L "$KSROOT/bin/tailscale.combined" ]; then
-        if ! elf_ok "$KSROOT/bin/tailscale.combined" "$ARCH"; then
-            elf_ok "$KSROOT/bin/tailscale.combined" "$other" || fail '旧核心架构与平台不匹配'
-            SWITCH_FROM=$other
-        fi
+    if [ ! -L "$DATA/current" ]; then
+        [ ! -e "$DATA/current" ] || fail '已安装核心目录结构无效'
+        return 0
     fi
-    [ -n "$SWITCH_FROM" ] || return 0
+    target=$(readlink "$DATA/current")
+    core_link_ok "$target" || fail '已安装核心目录结构无效'
+    arch=$("$VERIFIED_HELPER" json-get "$DATA/$target/descriptor.json" arch) || fail '已安装核心校验失败：核心描述缺少必要字段'
+    # Only a core that really is the other architecture is replaced.
+    [ "$arch" = "$(installed_arch)" ] || fail '已安装核心校验失败：核心目录与描述中的架构不一致'
+    case $arch in
+        "$ARCH") return 0;;
+        "$other") SWITCH_FROM=$other;;
+        *) fail '已安装核心校验失败：核心描述中的架构无效';;
+    esac
+    elf_ok "$DATA/$target/tailscale.combined" "$other" || fail '已安装核心校验失败：核心 ELF 格式或架构不匹配'
     # Switching deletes every installed core, so the plugin must be stopped.
     # A setting that cannot be read is not taken for stopped.
     enable=$(dbus get tailscale_enable) || fail '无法读取插件设置，没有做任何改动'
-    if [ "$enable" = 1 ] || ts_pid_alive || legacy_running; then
+    if [ "$enable" = 1 ] || ts_pid_alive; then
         fail "这个安装包使用 $(bits "$ARCH") 位核心，路由器上装的是 $(bits "$SWITCH_FROM") 位核心。换核心架构会删除已安装的全部核心，改用安装包附带的核心。请先在插件页面取消勾选「启用 Tailscale」并点「应用设置」，再重新安装"
     fi
 }
@@ -268,18 +257,13 @@ remove_cores() {
         # A dot entry is an interrupted update's copy, not a core.
         case ${dir##*/} in .*) ;; *) REMOVED_CORES=$((REMOVED_CORES + 1));; esac
     done
-    if [ -f "$KSROOT/bin/tailscale.combined" ] && [ ! -L "$KSROOT/bin/tailscale.combined" ]; then
-        rm -f "$KSROOT/bin/tailscale.combined" || fail '无法删除原版插件的核心'
-        REMOVED_CORES=$((REMOVED_CORES + 1))
-    fi
 }
 
 # Cores nothing points at, left by a switch whose deletion was interrupted:
 # it removed the pointers first. A fresh installation removes them.
 orphan_cores() {
     local dir
-    [ ! -L "$DATA/current" ] && [ ! -e "$DATA/current" ] || return 1
-    [ ! -f "$KSROOT/bin/tailscale.combined" ] || [ -L "$KSROOT/bin/tailscale.combined" ] || return 1
+    [ ! -L "$DATA/current" ] || return 1
     for dir in "$DATA"/cores/* "$DATA"/cores/.[!.]*; do
         [ -e "$dir" ] || [ -L "$dir" ] || continue
         return 0
@@ -287,42 +271,22 @@ orphan_cores() {
     return 1
 }
 
+# Keeps the installed core, or stages the bundled one in STAGE/core. Without an
+# installed core the store is empty by now: see orphan_cores.
 prepare_core() {
     if [ -L "$DATA/current" ]; then
-        OLD_CORE=$(readlink "$DATA/current")
-        core_link_ok "$OLD_CORE" || fail '已安装核心目录结构无效'
-        validate_core "$DATA/$OLD_CORE/tailscale.combined" "$DATA/$OLD_CORE/descriptor.json" || fail "已安装核心校验失败：$CORE_ERROR"
-        [ "$(readlink "$DATA/$OLD_CORE/tailscale")" = tailscale.combined ] && [ "$(readlink "$DATA/$OLD_CORE/tailscaled")" = tailscale.combined ] || fail '已安装核心链接无效'
-        OLD_KIND=current
-        SELECTED=$OLD_CORE
+        SELECTED=$(readlink "$DATA/current")
+        core_link_ok "$SELECTED" || fail '已安装核心目录结构无效'
+        validate_core "$DATA/$SELECTED/tailscale.combined" "$DATA/$SELECTED/descriptor.json" || fail "已安装核心校验失败：$CORE_ERROR"
+        [ "$(readlink "$DATA/$SELECTED/tailscale")" = tailscale.combined ] && [ "$(readlink "$DATA/$SELECTED/tailscaled")" = tailscale.combined ] || fail '已安装核心链接无效'
         say '保留已安装核心；可在插件页面手动检查更新。'
-    elif [ -e "$DATA/current" ]; then
-        fail '现有核心目录结构无法安全迁移'
-    elif [ -f "$KSROOT/bin/tailscale.combined" ] && [ ! -L "$KSROOT/bin/tailscale.combined" ]; then
-        elf_ok "$KSROOT/bin/tailscale.combined" "$ARCH" || fail '旧核心架构与平台不匹配'
-        LEGACY_VERSION=$("$VERIFIED_HELPER" version "$KSROOT/bin/tailscale.combined") || fail '无法读取旧核心版本'
-        LEGACY_SIZE=$(wc -c <"$KSROOT/bin/tailscale.combined" | tr -d ' ')
-        [ "$LEGACY_SIZE" -le 12582912 ] && [ "$LEGACY_SIZE" -gt 64 ] || fail '旧核心大小不受支持'
-        LEGACY_SHA=$("$VERIFIED_HELPER" sha256 "$KSROOT/bin/tailscale.combined") || fail '无法校验旧核心'
-        SELECTED=cores/$LEGACY_VERSION-legacy-$ARCH
-        mkdir -p "$STAGE/core" || fail '无法准备核心目录'
-        cp -p "$KSROOT/bin/tailscale.combined" "$STAGE/core/tailscale.combined" || fail '无法保留旧核心'
-        printf '{"schema":1,"version":"%s","build":"legacy","arch":"%s","origin":"legacy","unpacked_size":%s,"binary_sha256":"%s"}\n' "$LEGACY_VERSION" "$ARCH" "$LEGACY_SIZE" "$LEGACY_SHA" >"$STAGE/core/descriptor.json"
-        OLD_KIND=legacy
-        say '保留原 Tailscale 核心及身份；升级插件后可手动更新核心。'
-    else
-        SELECTED=cores/$CORE_VERSION-$CORE_BUILD-$ARCH
-        mkdir -p "$STAGE/core" || fail '无法准备核心目录'
-        cp -p "$PAYLOAD/tailscale.combined" "$STAGE/core/tailscale.combined" && cp "$STAGE/verified.json" "$STAGE/core/descriptor.json" || fail '无法准备核心'
+        return
     fi
-    if [ "$OLD_KIND" != current ]; then
-        ln -s tailscale.combined "$STAGE/core/tailscale" && ln -s tailscale.combined "$STAGE/core/tailscaled" || fail '无法创建核心链接'
-        chmod 755 "$STAGE/core/tailscale.combined"
-        if [ -e "$DATA/$SELECTED" ]; then
-            [ ! -L "$DATA/$SELECTED" ] || fail '现有核心版本目录不能使用符号链接'
-            validate_core "$DATA/$SELECTED/tailscale.combined" "$STAGE/core/descriptor.json" || fail "现有核心版本目录冲突：$CORE_ERROR"
-        fi
-    fi
+    SELECTED=cores/$CORE_VERSION-$CORE_BUILD-$ARCH
+    mkdir -p "$STAGE/core" || fail '无法准备核心目录'
+    cp -p "$PAYLOAD/tailscale.combined" "$STAGE/core/tailscale.combined" && cp "$STAGE/verified.json" "$STAGE/core/descriptor.json" || fail '无法准备核心'
+    ln -s tailscale.combined "$STAGE/core/tailscale" && ln -s tailscale.combined "$STAGE/core/tailscaled" || fail '无法创建核心链接'
+    chmod 755 "$STAGE/core/tailscale.combined"
 }
 
 prepare_files() {
@@ -348,9 +312,8 @@ prepare_files() {
         cp "$PKG/release.pub" "$STAGE/new/tailscale/release.pub" || fail '无法准备管理文件'
     ln -s ../tailscale/current/tailscale "$STAGE/new/bin/tailscale" && ln -s ../tailscale/current/tailscaled "$STAGE/new/bin/tailscaled" || fail '无法准备命令链接'
     printf '%s\n' bin/tsks-helper bin/tailscale bin/tailscaled "scripts/uninstall_$MODULE.sh" tailscale/release.pub tailscale/current >>"$STAGE/files"
-    # Retired files have no replacement: the legacy core location and the page,
-    # icon and uninstaller of the former software-center identity.
-    printf '%s\n' bin/tailscale.combined scripts/uninstall_tailscale.sh webs/Module_tailscale.asp res/icon-tailscale.png >>"$STAGE/files"
+    # Retired: the status has carried what this script reported since 3.7.0.
+    printf '%s\n' scripts/tailscale_tsnets >>"$STAGE/files"
     chmod 755 "$STAGE/new/bin/tsks-helper" "$STAGE/new/scripts/"* "$STAGE/new/init.d/"*
     chmod 644 "$STAGE/new/webs/"* "$STAGE/new/res/"* "$STAGE/new/tailscale/release.pub"
     while IFS= read -r rel; do
@@ -364,26 +327,7 @@ prepare_files() {
         dbus get "$key" >"$STAGE/dbus/$key" || fail '无法备份插件设置'
     done
     for key in version install name title description author link md5; do
-        dbus get "softcenter_module_${MODULE}_$key" >"$STAGE/dbus/softcenter_module_${MODULE}_$key" &&
-            dbus get "softcenter_module_tailscale_$key" >"$STAGE/dbus/softcenter_module_tailscale_$key" || fail '无法备份插件设置'
-    done
-}
-
-stop_legacy() {
-    local file pid tries
-    for file in "${TSKS_PROC:-/proc}"/[0-9]*/cmdline; do
-        legacy_pid_matches "$file" || continue
-        pid=${file%/cmdline}; pid=${pid##*/}
-        case $pid in ''|*[!0-9]*) continue;; esac
-        [ "$pid" -gt 1 ] || continue
-        kill "$pid" 2>/dev/null || continue
-        tries=0
-        while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 10 ]; do sleep 1; tries=$((tries + 1)); done
-        if kill -0 "$pid" 2>/dev/null && legacy_pid_matches "$file"; then
-            kill -KILL "$pid" 2>/dev/null || return 1
-            sleep 1
-            if kill -0 "$pid" 2>/dev/null && legacy_pid_matches "$file"; then return 1; fi
-        fi
+        dbus get "softcenter_module_${MODULE}_$key" >"$STAGE/dbus/softcenter_module_${MODULE}_$key" || fail '无法备份插件设置'
     done
 }
 
@@ -396,6 +340,12 @@ restore() {
     ts_stop >/dev/null 2>&1 || :
     if [ "$TOUCHED" = 1 ]; then
         while IFS= read -r rel; do
+            # Replaced whole: to the next installation, cores that nothing
+            # points at are abandoned ones.
+            if [ "$rel" = tailscale/current ] && [ -L "$STAGE/backup/$rel" ]; then
+                "$VERIFIED_HELPER" atomic-link "$(readlink "$STAGE/backup/$rel")" "$KSROOT/$rel" || rc=1
+                continue
+            fi
             rm -f "$KSROOT/$rel" || rc=1
             if [ -e "$STAGE/backup/$rel" ] || [ -L "$STAGE/backup/$rel" ]; then
                 cp -a "$STAGE/backup/$rel" "$KSROOT/$rel" || rc=1
@@ -413,8 +363,12 @@ restore() {
         done
     fi
     if [ -f "$STAGE/state.present" ]; then
-        cp -p "$STAGE/state" "$STATE" || rc=1
+        # Replaced whole, and only once the copy is on the disk: a power loss
+        # must not leave half an identity, or an empty one.
+        cp -p "$STAGE/state" "$STATE.restored" && sync && mv -f "$STATE.restored" "$STATE" || { rm -f "$STATE.restored"; rc=1; }
     fi
+    # The backup is deleted next.
+    sync
     [ "$rc" = 0 ] || say "自动恢复未全部完成；安装备份保留于 $STAGE" >&2
     return "$rc"
 }
@@ -447,9 +401,10 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 check_package_paths
 platform
+refuse_marketplace
 verify_helper
 check_package
-mkdir -p "$STAGE" || fail '无法创建安全暂存目录'
+mkdir "$STAGE" || fail '无法创建安全暂存目录'
 chmod 700 "$STAGE"
 # Package files have been checksum-validated before sourcing the library.
 . "$PKG/scripts/tailscale_lib.sh"
@@ -458,7 +413,15 @@ HELPER=$VERIFIED_HELPER
 ts_lock || fail '另一个操作正在运行，请稍后安装'
 LOCKED=1
 # An unfinished core transaction must be recovered before plugin replacement.
-[ ! -e "$DATA/update.txn" ] && [ ! -L "$DATA/update.txn" ] || fail 'recovery_required：上次核心操作尚未恢复。请在插件页面重试核心操作，并查看操作日志后再安装'
+[ ! -e "$DATA/update.txn" ] && [ ! -L "$DATA/update.txn" ] || fail 'recovery_required：上次核心操作尚未恢复。请在插件页面重试核心操作，并查看日志后再安装'
+# A run cut short before it stopped the service left copies only. They would
+# take the space this one needs. A later one may hold the only good backup.
+for path in "$KSROOT"/.tailscale-install.[0-9]*; do
+    # Only names given above: a process ID, with ".1" added to a taken one.
+    case ${path##*/.tailscale-install.} in *[!0-9.]*) continue;; esac
+    [ -d "$path" ] && [ ! -L "$path" ] && [ "$path" != "$STAGE" ] || continue
+    [ -e "$path/state" ] || [ -e "$path/state.present" ] || [ -e "$path/state.absent" ] || rm -rf "$path"
+done
 # All version probes, snapshots and replacements share the lifecycle lock.
 detect_switch
 space_preflight
@@ -467,11 +430,11 @@ if [ -n "$SWITCH_FROM" ] || orphan_cores; then remove_cores; fi
 prepare_core
 prepare_files
 STOPPED=1
-stop_legacy && ts_stop || fail '无法安全停止现有服务'
+ts_stop || fail '无法安全停止现有服务'
 if [ -f "$STATE" ]; then cp -p "$STATE" "$STAGE/state" && : >"$STAGE/state.present" || fail '无法备份连接身份'; else : >"$STAGE/state.absent"; fi
 TOUCHED=1
 mkdir -p "$DATA/cores" "$KSROOT/bin" "$KSROOT/scripts" "$KSROOT/init.d" "$KSROOT/webs" "$KSROOT/res" || fail '无法创建插件目录'
-if [ "$OLD_KIND" != current ] && [ ! -e "$DATA/$SELECTED" ]; then
+if [ -d "$STAGE/core" ]; then
     mv "$STAGE/core" "$DATA/$SELECTED" || fail '无法安装核心'
     NEW_CORE=$SELECTED
 fi
@@ -484,22 +447,20 @@ while IFS= read -r rel; do
     fi
 done <"$STAGE/files"
 "$VERIFIED_HELPER" atomic-link "$SELECTED" "$DATA/current" || fail '无法切换核心链接'
-for pair in tailscale_enable:0 tailscale_ipv4_enable:1 tailscale_ipv6_enable:1 tailscale_advertise_routes:1 tailscale_accept_routes:1 tailscale_exit_node:0 tailscale_watchdog_enable:1 tailscale_accept_dns:0 tailscale_custom_routes_enable:0 tailscale_accept_routes_lan:1 tailscale_app_connector_periodic:0 tailscale_port:22893 tailscale_proxy_compat:1 tailscale_relay_enable:0 tailscale_relay_port:22913; do
+for pair in tailscale_enable:0 tailscale_ipv4_enable:1 tailscale_ipv6_enable:1 tailscale_advertise_routes:1 tailscale_accept_routes:1 tailscale_exit_node:0 tailscale_watchdog_enable:1 tailscale_accept_dns:0 tailscale_custom_routes_enable:0 tailscale_app_connector:0 tailscale_accept_routes_lan:1 tailscale_app_connector_periodic:0 tailscale_port:22893 tailscale_proxy_compat:1 tailscale_relay_enable:0 tailscale_relay_port:22913; do
     key=${pair%:*}; value=${pair#*:}
-    [ -n "$(dbus get "$key")" ] || dbus set "$key=$value" || fail '无法设置默认参数'
+    # A setting that cannot be read is not one that was never set. Unset, it
+    # has the same default.
+    saved=$(dbus get "$key") || continue
+    [ -n "$saved" ] || dbus set "$key=$value" || fail '无法设置默认参数'
 done
 HELPER=$KSROOT/bin/tsks-helper
 ts_start || fail '服务就绪检查失败'
 # Registration follows successful readiness, including disabled fresh installs.
 # The software center's "官网 / GitHub" button opens the registered link.
-for pair in tailscale_version=3.6.0 version=3.6.0 install=1 "name=$MODULE" title=Tailscale 'description=连接 Tailscale 网络，共享局域网和互联网出口' 'author=ThetaPilla, sadog' link=https://github.com/thetapilla/tailscale-koolshare; do
+for pair in tailscale_version=3.7.0 version=3.7.0 install=1 "name=$MODULE" title=Tailscale 'description=连接 Tailscale 网络，共享局域网和互联网出口' 'author=ThetaPilla, sadog' link=https://github.com/thetapilla/tailscale-koolshare; do
     case $pair in tailscale_version=*) ;; *) pair=softcenter_module_${MODULE}_$pair;; esac
     dbus set "$pair" || fail '无法注册插件'
-done
-# The former identity must not remain: the software center would list it as an
-# installed marketplace plugin and offer the marketplace version as its update.
-for key in version install name title description author link md5; do
-    [ -z "$(dbus get "softcenter_module_tailscale_$key")" ] || dbus remove "softcenter_module_tailscale_$key" || fail '无法移除旧的软件中心登记'
 done
 COMMITTED=1
 if [ -n "$SWITCH_FROM" ]; then
@@ -510,4 +471,4 @@ fi
 if [ "$PLATFORM" = hnd ] && [ "$ARCH" = arm ] && machine_64; then
     say '本机的 Linux 内核是 64 位，也可以改用 _hnd64 安装包，使用 64 位核心。'
 fi
-say "Tailscale 3.6.0 安装完成（${PLATFORM} / ${ARCH}）；现有配置与连接身份已保留。"
+say "Tailscale 3.7.0 安装完成（${PLATFORM} / ${ARCH}）；现有配置与连接身份已保留。"

@@ -510,3 +510,54 @@ func TestPrimeProductionTransportUsesOwnAddress(t *testing.T) {
 		t.Fatalf("%+v %v queries %d", out, e, count)
 	}
 }
+
+// The software center delivers no reply of 128 KiB or more, and a connector
+// keeps every address it ever learned.
+func TestStatusStaysSmallWhateverAConnectorLearned(t *testing.T) {
+	domains, routes := map[string][]string{}, []string{"192.168.50.0/24", "2001:db8::/32"}
+	learn := func(domain, ip, bits string) {
+		domains[domain] = append(domains[domain], ip)
+		routes = append(routes, ip+bits)
+	}
+	// It begins the network above without being it.
+	learn("a.test", "2001:db8::", "/128")
+	for i := range 4000 {
+		learn(fmt.Sprintf("%02d.%s.test", i%20, strings.Repeat("long-", 10)+"name"), fmt.Sprintf("203.%d.%d.7", i/250, i%250), "/32")
+	}
+	advertised, _ := json.Marshal(routes)
+	learned, _ := json.Marshal(map[string]any{"Domains": domains})
+	socket := testSocket(t)
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/localapi/v0/status":
+			fmt.Fprintf(w, `{"Version":"1.106.6","BackendState":"Running","Self":{"Online":true,"Tags":["tag:c"],"PrimaryRoutes":%s}}`, advertised)
+		case "/localapi/v0/prefs":
+			fmt.Fprintf(w, `{"AppConnector":{"Advertise":true},"AdvertiseRoutes":%s}`, advertised)
+		case "/localapi/v0/appc-route-info":
+			w.Write(learned)
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+	got := readStatus(socket)
+	listed := 0
+	for _, ips := range got.AppConnector.Learned {
+		listed += len(ips)
+	}
+	if listed != 256 || got.AppConnector.Total != 4001 {
+		t.Fatalf("%d of %d addresses listed", listed, got.AppConnector.Total)
+	}
+	want := []string{"192.168.50.0/24", "2001:db8::/32"}
+	if !reflect.DeepEqual(got.Routes.Advertised, want) || !reflect.DeepEqual(got.Routes.Primary, want) {
+		t.Fatalf("%d and %d routes, want %v", len(got.Routes.Advertised), len(got.Routes.Primary), want)
+	}
+	if b, _ := json.Marshal(got); len(b) > 60000 {
+		t.Fatalf("a status of %d bytes", len(b))
+	}
+}

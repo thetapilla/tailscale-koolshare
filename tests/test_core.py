@@ -66,6 +66,12 @@ elif name=='cp':
     sys.exit(subprocess.run(['/bin/cp',*args]).returncode)
 '''
 
+# What a real core keeps in its state file. A login adds a profile, a logout
+# removes it but leaves _current-profile. The core omits HaveNodeKey when it is
+# false, so a status without a key reads as null.
+IDENTITY = '{"_current-profile":"cHJvZmlsZS1kNDBh","_machinekey":"a2V5","profile-d40a":"original-identity-and-current-preferences"}'
+LOGGED_OUT = '{"_current-profile":"cHJvZmlsZS1kNDBh","_machinekey":"a2V5","_profiles":"e30="}'
+
 LIFECYCLE = r'''
 ts_stop() {
     printf 'stop %s\n' "$(readlink "$DATA/current")" >>"$RUN/lifecycle"
@@ -114,7 +120,7 @@ class CoreTests(unittest.TestCase):
         (self.base / "proc").mkdir(exist_ok=True)
         (self.base / "proc/meminfo").write_text("MemAvailable: 100000 kB\nMemFree: 100000 kB\n")
         self.state = self.ks / "configs/tailscale/tailscaled.state"
-        self.state.write_text("original-identity-and-current-preferences")
+        self.state.write_text(IDENTITY)
         # Omitted versions default to the active core. Explicit fixture values
         # must reach the self-check unchanged so mismatches can be detected.
         self.status.pop("version")
@@ -160,7 +166,7 @@ class CoreTests(unittest.TestCase):
 
     def assert_untouched(self):
         self.assertEqual(os.readlink(self.data / "current"), self.old)
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
         self.assertEqual(self.lifecycle(), [])
         self.assertFalse((self.data / "update.txn").exists())
 
@@ -179,7 +185,7 @@ class CoreTests(unittest.TestCase):
         self.shell("ts_lock; ts_job_begin 101; ts_core_update")
         self.assertEqual(os.readlink(self.data / "current"), self.new)
         self.assertEqual(os.readlink(self.data / "previous"), self.old)
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
         self.assertEqual(self.lifecycle(), [f"stop {self.old}", f"start {self.new}"])
         self.assertFalse((self.data / "update.txn").exists())
         self.assertFalse((self.data / "update.state").exists())
@@ -191,7 +197,7 @@ class CoreTests(unittest.TestCase):
                     "version": "1.104.1", "version_long": version_long}})
                 self.shell("ts_lock; ts_job_begin 116; ts_core_update")
                 self.assertEqual(os.readlink(self.data / "current"), self.new)
-                self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+                self.assertEqual(self.state.read_text(), IDENTITY)
                 self.assertEqual(json.loads((self.run / "core-health.json").read_text())["version_long"], version_long)
                 (self.data / "current").unlink()
                 (self.data / "current").symlink_to(self.old)
@@ -204,7 +210,7 @@ class CoreTests(unittest.TestCase):
                 result = self.shell("ts_lock; ts_core_update", check=False)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(os.readlink(self.data / "current"), self.old)
-                self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+                self.assertEqual(self.state.read_text(), IDENTITY)
                 self.assertIn("运行核心的源码版本与发布记录不符", (self.run / "events.log").read_text())
 
     def test_legacy_target_without_source_metadata_accepts_matching_release(self):
@@ -217,7 +223,7 @@ class CoreTests(unittest.TestCase):
             "version": "1.94.2", "version_long": "1.94.2-teeeeeeeee"}})
         self.shell(f"ts_lock; ts_core_switch {target}")
         self.assertEqual(os.readlink(self.data / "current"), target)
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
 
     def test_actual_version_mismatch_and_nonrelease_versions_roll_back(self):
         for version in ("1.104.10", "1.102.4", "1.104.1evil", "1.104.1-rc1",
@@ -227,7 +233,7 @@ class CoreTests(unittest.TestCase):
                 result = self.shell("ts_lock; ts_job_begin 117; ts_core_update", check=False)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(os.readlink(self.data / "current"), self.old)
-                self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+                self.assertEqual(self.state.read_text(), IDENTITY)
                 self.assertIn("版本不匹配", (self.run / "events.log").read_text())
 
     def test_transient_api_failure_or_loading_identity_is_resampled(self):
@@ -236,7 +242,7 @@ class CoreTests(unittest.TestCase):
                 self.write("status-queue.json", [self.status, transient, self.status])
                 self.shell("ts_lock; ts_core_update")
                 self.assertEqual(os.readlink(self.data / "current"), self.new)
-                self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+                self.assertEqual(self.state.read_text(), IDENTITY)
                 (self.data / "current").unlink()
                 (self.data / "current").symlink_to(self.old)
 
@@ -245,7 +251,7 @@ class CoreTests(unittest.TestCase):
         result = self.shell("ts_lock; ts_core_update", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(os.readlink(self.data / "current"), self.old)
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
         self.assertIn("未能确认原有设备身份", (self.run / "events.log").read_text())
 
     def test_explicit_node_key_loss_rolls_back(self):
@@ -254,8 +260,45 @@ class CoreTests(unittest.TestCase):
         result = self.shell("ts_lock; ts_core_update", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(os.readlink(self.data / "current"), self.old)
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
         self.assertIn("原有设备密钥不可用", (self.run / "events.log").read_text())
+
+    def test_a_lost_login_rolls_back_even_when_the_old_status_was_unreadable(self):
+        # The old core did not answer before the switch; its saved state still
+        # tells whether it was logged in.
+        lost = {"node_id": "", "backend_state": "NeedsLogin", "have_node_key": None}
+        silent = {"ok": False, "backend_state": "", "node_id": "", "have_node_key": None}
+        self.write("status-by-core.json", {self.old: silent, self.new: lost})
+        self.assertEqual(self.shell("ts_lock; ts_core_update", check=False).returncode, 2)
+        self.assertEqual(os.readlink(self.data / "current"), self.old)
+        self.assertEqual(self.state.read_text(), IDENTITY)
+        self.assertIn("未能确认原有设备身份", (self.run / "events.log").read_text())
+        # A router that never logged in, or logged out, has nothing to lose.
+        for state in ("{}", LOGGED_OUT):
+            with self.subTest(state=state):
+                self.state.write_text(state)
+                self.shell("ts_lock; ts_core_update")
+                self.assertEqual(os.readlink(self.data / "current"), self.new)
+                (self.data / "current").unlink()
+                (self.data / "current").symlink_to(self.old)
+
+    def test_a_login_made_during_a_switch_survives_its_interruption(self):
+        # The state held no login before, so there is none to put back.
+        for state in ("{}", LOGGED_OUT):
+            with self.subTest(state=state):
+                self.state.write_text(state)
+                cut = "ts_start() { printf %s '" + IDENTITY + "' >\"$STATE\"; kill -9 $$; }; "
+                self.assertNotEqual(self.shell(cut + "ts_lock; ts_core_update", check=False).returncode, 0)
+                self.assertTrue((self.data / "update.txn").exists())
+                self.shell("ts_lock; ts_core_recover")
+                self.assertEqual(os.readlink(self.data / "current"), self.old)
+                self.assertEqual(self.state.read_text(), IDENTITY)
+
+    def test_an_identity_that_cannot_be_read_stops_the_switch(self):
+        # grep is the reader: 2 is its status for a file it cannot read.
+        self.assertNotEqual(self.shell("grep() { return 2; }; ts_lock; ts_core_update", check=False).returncode, 0)
+        self.assert_untouched()
+        self.assertIn("无法读取连接身份", (self.run / "events.log").read_text())
 
     def test_control_plane_offline_without_self_keeps_healthy_core_and_node_key(self):
         for state in ("Starting", "Running"):
@@ -264,7 +307,7 @@ class CoreTests(unittest.TestCase):
                     "have_node_key": True, "online": False, "health_codes": ["mapresponse-timeout"]}})
                 self.shell("ts_lock; ts_core_update")
                 self.assertEqual(os.readlink(self.data / "current"), self.new)
-                self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+                self.assertEqual(self.state.read_text(), IDENTITY)
                 self.assertIn("等待控制面同步设备信息", (self.run / "events.log").read_text())
                 (self.data / "current").unlink()
                 (self.data / "current").symlink_to(self.old)
@@ -412,7 +455,7 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.data / "previous"))
         self.assertEqual(self.cores(), [self.new.split("/")[1]])
         self.assertEqual(self.lifecycle(), [f"stop {self.old}", f"start {self.new}"])
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
         self.assertEqual(json.loads((self.web / "tailscale3_302.json").read_text())["state"], "success")
         status = json.loads(self.entry("tailscale_fettle").stdout)["core"]
         self.assertEqual((status["can_rollback"], status["can_cleanup"], status["keep_previous"]), (False, False, False))
@@ -442,6 +485,16 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(os.readlink(self.data / "current"), self.new)
                 self.assertEqual((self.data / self.old / "tailscale.combined").exists(), kept)
                 self.assertEqual(self.read("config.json")["tailscale_core_keep_previous"], saved_meanwhile)
+
+    def test_an_update_without_a_choice_takes_the_one_saved_when_it_was_accepted(self):
+        # Recovering an earlier switch comes first and takes a while.
+        self.journal("switched")
+        (self.mock / "save-keep-during-start").write_text("0")
+        self.stub_lifecycle()
+        self.entry("tailscale_core", "313", "update")
+        self.assertEqual(os.readlink(self.data / "current"), self.new)
+        self.assertTrue((self.data / self.old / "tailscale.combined").exists())
+        self.assertEqual(self.read("config.json")["tailscale_core_keep_previous"], "0")
 
     def test_a_choice_saved_while_an_update_recovers_stays_the_newer_one(self):
         # Page A's update carries "do not keep". It first recovers an
@@ -605,12 +658,85 @@ class CoreTests(unittest.TestCase):
         self.assertFalse((self.data / self.new / "stale-file").exists())
         self.assertFalse((self.data / self.new / "core").exists())
 
+    def test_an_update_clears_what_an_interrupted_one_left_in_memory(self):
+        (self.run / "core-555/core").mkdir(parents=True)
+        # The helper downloads to a name of its own and renames the file last.
+        for name in ("core-555/core.tar.gz", "core-555/core/tailscale.combined", "feed-555.json", "feed-555.descriptor", ".download-123", "core-health.json"):
+            (self.run / name).write_text("{}")
+        self.shell("ts_lock; ts_job_begin 557; ts_core_update")
+        self.assertEqual(sorted(path.name for path in self.run.iterdir() if path.name.startswith(("core-", "feed-", ".download-"))), ["core-health.json"])
+
+    def test_a_failed_core_task_shows_its_reason(self):
+        for number, (fault, action, reason) in enumerate((
+                ("fetch-manifest", "check", "从 GitHub 和镜像下载均失败，请检查网络、DNS 和系统时间后重试"),
+                ("signature", "check", "核心的发布信息没有通过签名校验，已停止"),
+                ("archive-hash", "update", "下载的核心没有通过校验或无法解包，已停止更新；请稍后重试"),
+                ("persistent-copy", "update", "无法保存新核心，请检查存储空间后重试")), 558):
+            with self.subTest(fault=fault):
+                self.write("fault.json", fault)
+                self.assertNotEqual(self.entry("tailscale_core", str(number), action, check=False).returncode, 0)
+                self.assertEqual(json.loads((self.web / f"tailscale3_{number}.json").read_text())["message"], reason)
+                self.assertIn(reason, (self.web / f"tailscale3_{number}.log").read_text())
+        # The reason for a recovery that fails is shown as well.
+        self.write("fault.json", "")
+        (self.data / "update.txn").write_text("invalid JSON")
+        for number, script, action in ((570, "tailscale_core", "check"), (571, "tailscale_config", "stop")):
+            self.entry(script, str(number), action, check=False)
+            self.assertEqual(json.loads((self.web / f"tailscale3_{number}.json").read_text())["message"], "核心恢复记录无效，请保留记录并检查诊断摘要")
+
+    def test_unknown_free_space_deletes_no_core(self):
+        self.shell("ts_lock; ts_core_update")
+        self.offer(self.descriptor("1.104.2", "r1", "b" * 40))
+        self.assertNotEqual(self.shell("df() { return 1; }; ts_lock; ts_core_update", check=False).returncode, 0)
+        self.assertTrue((self.data / self.old / "tailscale.combined").exists())
+        self.assertEqual(os.readlink(self.data / "previous"), self.old)
+        self.assertIn("无法读取可用存储空间", (self.run / "events.log").read_text())
+
+    def test_a_core_that_cannot_be_started_by_its_names_is_no_core(self):
+        for name in ("tailscale", "tailscaled"):
+            path = self.data / self.old / name
+            for damage in (path.unlink, lambda: path.symlink_to("elsewhere")):
+                damage()
+                self.assertNotEqual(self.shell('ts_core_valid "$DATA/current"', check=False).returncode, 0)
+            path.unlink()
+            path.symlink_to("tailscale.combined")
+        self.shell('ts_core_valid "$DATA/current"')
+        # What starts it need not be the link the updater makes.
+        path.unlink()
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+        self.shell('ts_core_valid "$DATA/current"')
+
+    def test_every_core_that_is_refused_says_why(self):
+        self.make_core(self.newdesc["version"], self.newdesc["build"], self.newdesc["source_commit"])
+        folder = self.data / self.new
+        descriptor = (folder / "descriptor.json").read_text()
+        for number, (damage, reason) in enumerate((
+                (lambda: (folder / "tailscaled").unlink(), "核心文件不完整，请重新下载核心后重试"),
+                (lambda: (folder / "descriptor.json").write_text("{}"), "核心文件不完整，请重新下载核心后重试"),
+                (lambda: (folder / "descriptor.json").write_text(descriptor.replace('"1.104.1"', '"1.104.2"')), "核心无法运行，或版本与发布信息不符"),
+                (lambda: (folder / "descriptor.json").write_text(descriptor.replace(self.newdesc["binary_sha256"], "e" * 64)), "核心文件校验失败，已停止切换；请重新下载核心后重试")), 580):
+            with self.subTest(reason=reason):
+                damage()
+                (self.run / "events.log").unlink(missing_ok=True)
+                self.assertNotEqual(self.shell(f"ts_lock; ts_core_switch {self.new}", check=False).returncode, 0)
+                self.assertIn(reason, (self.run / "events.log").read_text())
+                (folder / "descriptor.json").write_text(descriptor)
+                if not (folder / "tailscaled").exists():
+                    (folder / "tailscaled").symlink_to("tailscale.combined")
+        # The same version installed from other bytes than the feed offers.
+        (self.data / "current").unlink()
+        (self.data / "current").symlink_to(self.new)
+        self.offer(dict(self.newdesc, binary_sha256="f" * 64))
+        self.assertNotEqual(self.entry("tailscale_core", "590", "update", check=False).returncode, 0)
+        self.assertEqual(json.loads((self.web / "tailscale3_590.json").read_text())["message"], "已安装的同版本核心与发布信息不一致，请重新安装插件")
+
     def test_startup_failure_rolls_back_core_and_state(self):
         (self.mock / "fail-start-target").write_text(self.new)
         result = self.shell("ts_lock; ts_job_begin 104; ts_core_update", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(os.readlink(self.data / "current"), self.old)
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
         self.assertEqual(self.lifecycle(), [f"stop {self.old}", f"start {self.new}", f"stop {self.new}", f"start {self.old}"])
         job = json.loads((self.web / "tailscale3_104.json").read_text())
         self.assertEqual(job["state"], "rolled_back")
@@ -622,7 +748,7 @@ class CoreTests(unittest.TestCase):
         result = self.shell("ts_lock; ts_job_begin 114; ts_core_update", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(os.readlink(self.data / "current"), self.old)
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
         self.assertEqual(json.loads((self.web / "tailscale3_114.json").read_text())["state"], "rolled_back")
         self.assertIn("设备身份发生变化", (self.run / "events.log").read_text())
 
@@ -633,7 +759,7 @@ class CoreTests(unittest.TestCase):
                 result = self.shell("ts_lock; ts_job_begin 115; ts_core_update", check=False)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(os.readlink(self.data / "current"), self.old)
-                self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+                self.assertEqual(self.state.read_text(), IDENTITY)
                 self.assertEqual(json.loads((self.web / "tailscale3_115.json").read_text())["state"], "rolled_back")
                 self.assertIn("已授权设备需要重新登录或批准", (self.run / "events.log").read_text())
 
@@ -641,7 +767,7 @@ class CoreTests(unittest.TestCase):
         self.write("fault.json", "switch-link")
         self.assertNotEqual(self.shell("ts_lock; ts_core_update", check=False).returncode, 0)
         self.assertEqual(os.readlink(self.data / "current"), self.old)
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
         self.assertFalse((self.data / "update.txn").exists())
 
     def test_disabled_plugin_update_does_not_start_daemon(self):
@@ -649,16 +775,16 @@ class CoreTests(unittest.TestCase):
         self.shell("ts_lock; ts_core_update")
         self.assertEqual(os.readlink(self.data / "current"), self.new)
         self.assertEqual(self.lifecycle(), [f"stop {self.old}"])
-        self.assertEqual(self.state.read_text(), "original-identity-and-current-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY)
 
     def test_manual_rollback_uses_current_state_not_an_old_snapshot(self):
         self.shell("ts_lock; ts_core_update")
-        self.state.write_text("recent-device-identity-and-preferences")
+        self.state.write_text(IDENTITY.replace("original", "recent"))
         (self.data / "update.state").write_text("unrelated-old-backup")
         self.shell("ts_lock; ts_core_rollback")
         self.assertEqual(os.readlink(self.data / "current"), self.old)
         self.assertEqual(os.readlink(self.data / "previous"), self.new)
-        self.assertEqual(self.state.read_text(), "recent-device-identity-and-preferences")
+        self.assertEqual(self.state.read_text(), IDENTITY.replace("original", "recent"))
         self.assertFalse((self.data / "update.state").exists())
 
     def test_interrupted_prepared_phase_does_not_restore_uncommitted_backup(self):
@@ -702,6 +828,54 @@ class CoreTests(unittest.TestCase):
         (self.data / "update.txn").write_text('{"old":"../../outside","new":"cores/test"}')
         self.assertNotEqual(self.shell("ts_lock; ts_core_recover", check=False).returncode, 0)
 
+    def test_the_identity_backup_outlives_the_record_that_needs_it(self):
+        self.journal("switched")
+        stuck = 'rm() { case "$*" in *update.txn*) return 1;; esac; /bin/rm "$@"; }; '
+        self.assertNotEqual(self.shell(stuck + "ts_lock; ts_core_recover", check=False).returncode, 0)
+        self.assertTrue((self.data / "update.state").exists())
+        self.shell("ts_lock; ts_core_recover")
+        self.assertEqual(self.state.read_text(), "snapshot-identity-before-update")
+        self.assertFalse((self.data / "update.txn").exists() or (self.data / "update.state").exists())
+
+    def test_a_switch_that_cannot_be_committed_is_undone_at_once(self):
+        # Left alone, the next recovery would put the old identity over
+        # whatever the new core did until then.
+        full = 'mv() { case "$*" in *.update.txn.*) ! grep -q committed "$2" || return 1;; esac; /bin/mv "$@"; }; '
+        result = self.shell(full + "ts_lock; ts_job_begin 121; ts_core_update", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(os.readlink(self.data / "current"), self.old)
+        self.assertEqual(self.state.read_text(), IDENTITY)
+        self.assertEqual(self.lifecycle()[-1], f"start {self.old}")
+        self.assertFalse((self.data / "update.txn").exists())
+        job = json.loads((self.web / "tailscale3_121.json").read_text())
+        self.assertEqual((job["state"], job["message"]), ("rolled_back", "无法写入核心切换记录，请检查存储空间"))
+
+    def test_a_recovered_core_that_does_not_start_blocks_nothing(self):
+        # Its settings may be what keeps it from starting: a submission has to
+        # get through, and automatic recovery waits while a record exists.
+        self.journal("switched")
+        (self.mock / "fail-start-target").write_text(self.old)
+        self.shell('ID=122; ts_mutation stop')
+        self.assertEqual(self.lifecycle(), [f"stop {self.new}", f"start {self.old}", f"stop {self.old}"])
+        self.assertEqual(json.loads((self.web / "tailscale3_122.json").read_text())["state"], "success")
+        self.assertFalse((self.data / "update.txn").exists() or (self.data / "update.state").exists())
+
+    def test_a_failed_switch_says_when_the_old_core_does_not_start_either(self):
+        both = "ts_start() { ts_fail 启动失败的原因; return 1; }; "
+        self.assertEqual(self.shell(both + "ts_lock; ts_job_begin 123; ts_core_update", check=False).returncode, 2)
+        self.assertEqual(os.readlink(self.data / "current"), self.old)
+        job = json.loads((self.web / "tailscale3_123.json").read_text())
+        self.assertEqual((job["state"], job["message"]),
+                         ("rolled_back", "启动失败的原因；恢复后服务也没有启动成功，请查看诊断摘要"))
+
+    def test_a_record_of_another_kind_is_never_taken_for_none(self):
+        for make in ((self.data / "update.txn").mkdir, lambda: (self.data / "update.txn").symlink_to("nowhere")):
+            make()
+            self.assertNotEqual(self.shell("ts_lock; ts_core_recover", check=False).returncode, 0)
+            self.assertIn("核心恢复记录无效", (self.run / "events.log").read_text())
+            path = self.data / "update.txn"
+            path.unlink() if path.is_symlink() else path.rmdir()
+
     def test_config_recovers_before_action_and_watchdog_skips_pending_transaction(self):
         self.journal("switched")
         self.shell('ID=105; ts_mutation stop')
@@ -712,6 +886,13 @@ class CoreTests(unittest.TestCase):
         self.shell('ts_lock; ts_watchdog_run')
         self.assertTrue((self.data / "update.txn").exists())
         self.assertFalse((self.run / "watchdog-state").exists())
+
+    def test_a_firewall_event_leaves_an_interrupted_core_switch_alone(self):
+        # The firmware may raise it at any moment; it never restarts the service.
+        self.journal("switched")
+        self.shell('ts_firewall_apply() { echo applied >>"$RUN/lifecycle"; }; ID=107; ts_mutation start_nat')
+        self.assertEqual(self.lifecycle(), ["applied"])
+        self.assertTrue((self.data / "update.txn").exists())
 
     def test_bad_journal_is_acknowledged_and_reported_as_failed_job(self):
         (self.data / "update.txn").write_text("invalid JSON")

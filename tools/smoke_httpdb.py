@@ -195,20 +195,40 @@ sys.exit(7)
                                                      "wan_primary": "0", "wan0_state_t": "0", "wan0_link": "0"}))
     (fixture / "proc/meminfo").write_text("MemAvailable: 131072 kB\nMemFree: 131072 kB\n")
     (fixture / "proc/uptime").write_text("3600.00 0.00\n")
+    statistics = fixture / "sys/class/net/tailscale0/statistics"
+    statistics.mkdir(parents=True)
+    (statistics / "rx_bytes").write_text("43195698\n")
+    (statistics / "tx_bytes").write_text("3914488\n")
     (fixture / "cli_output.json").write_text(json.dumps('100.64.0.1 fixture "device" active\n'))
     (Path("/koolshare/tailscale/current/descriptor.json")).write_text(json.dumps({"version": "1.102.4", "arch": "arm" if machine == 40 else "arm64"}))
     Path("/koolshare/tailscale/release.pub").write_text("fixture-public-key")
     Path("/koolshare/configs/tailscale/tailscaled.state").write_text("private-fixture-identity")
 
     health_message = '诊断 "引用" \\ 路径\r\n下一行\t<script>&'
+    # The other devices the core reports; counters grow with every read.
+    devices, reads = 5, 0
+    def peers():
+        kinds = ({"CurAddr": "198.51.100.9:22893", "Relay": "tok", "Active": True}, {"PeerRelay": "198.51.100.7:22913:vni:4", "Relay": "hkg", "Active": True},
+                 {"Relay": "hkg", "Active": True}, {"Relay": "tok"}, {"Relay": "tok", "Online": False})
+        return {f"nodekey:{i:064x}": {"ID": f"nFixture{i}CNTRL", "HostName": f"device-{i}", "DNSName": f"device-{i:03d}.tail0fixture.ts.net.", "OS": "linux",
+                                      "TailscaleIPs": [f"100.64.{i // 250}.{i % 250 + 2}"], "Online": True, "RxBytes": reads * 3000000 * (i % 5 < 3), "TxBytes": reads * 60000 * (i % 5 < 3),
+                                      "CapMap": {f"https://tailscale.com/cap/fixture-{n}": None for n in range(12)}, **kinds[i % 5]} for i in range(devices)}
     class LocalAPI(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
+        def do_POST(self):
+            self.answer({"Err": "", "LatencySeconds": 0.0123} if self.path.startswith("/localapi/v0/ping?") else None)
+
         def do_GET(self):
+            nonlocal reads
             if self.path.startswith("/localapi/v0/status"):
                 body = {"Version": "1.102.4", "BackendState": "Running", "Health": [health_message], "AuthURL": "",
-                        "HaveNodeKey": True, "Self": {"ID": "fixture-node", "Online": True, "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]}}
+                        "HaveNodeKey": True, "MagicDNSSuffix": "tail0fixture.ts.net",
+                        "Self": {"ID": "fixture-node", "Online": True, "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]}}
+                if not self.path.endswith("?peers=false"):
+                    reads += 1
+                    body["Peer"] = peers()
             elif self.path == "/localapi/v0/prefs":
                 body = {"WantRunning": True, "LoggedOut": False, "AppConnector": {"Advertise": False}, "AdvertiseRoutes": []}
             elif self.path.startswith("/localapi/v0/watch-ipn-bus"):
@@ -216,6 +236,11 @@ sys.exit(7)
             elif self.path == "/localapi/v0/derpmap":
                 body = {"Regions": {"1": {"RegionID": 1, "RegionCode": "fix", "RegionName": "Fixture Region"}}}
             else:
+                body = None
+            self.answer(body)
+
+        def answer(self, body):
+            if body is None:
                 self.send_error(404)
                 return
             data = json.dumps(body).encode()
@@ -307,6 +332,11 @@ sys.exit(7)
         large_reply = json.loads(request_http("/_api/", {"id": 98765432, "method": "tailscale_args_probe", "params": ["0111101011", oversized_wire], "fields": {}}))
         if large_reply.get("result") != -6:
             assert json.loads(large_reply["result"])["routes"] == oversized_wire
+        # The largest body the software center passes on is 131071 bytes. The
+        # helper keeps the status, the longest reply, well below that.
+        write_executable(Path("/koolshare/scripts/tailscale_size_probe"), '#!/bin/sh\n. /koolshare/scripts/tailscale_lib.sh\nts_init || exit 1\nID=$1\nts_reply "{\\"fill\\":\\"$(head -c 100000 /dev/zero | tr \'\\000\' a)\\"}"\n')
+        _, actual = rpc("tailscale_size_probe")
+        assert actual == {"fill": "a" * 100000}, len(actual.get("fill", ""))
         if params_only:
             print(json.dumps({"ok": True, "mode": "route-parameter-transport", "encoding": "b64-prefix", "empty_argument_preserved": True, "dbus_get_trailing_newline": stored.endswith(b"\n"),
                               "oversized_wire_rejected": large_reply.get("result") == -6,
@@ -326,6 +356,8 @@ sys.exit(7)
         probe.mkdir()
         binary = probe / "tailscale.combined"
         write_executable(binary, "#!/bin/sh\nprintf '1.102.4\\n'\n")
+        for name in ("tailscale", "tailscaled"):
+            (probe / name).symlink_to(binary.name)
         (probe / "descriptor.json").write_text(json.dumps({"version": "1.102.4", "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}))
         subprocess.run(["/bin/sh", "-c", '. /koolshare/scripts/tailscale_lib.sh; ts_init; . /koolshare/scripts/tailscale_core_lib.sh; ts_core_valid /fixture/valid-core'],
                        env=env, check=True, timeout=10)
@@ -347,8 +379,18 @@ sys.exit(7)
         _, large = rpc("tailscale_fettle")
         assert large["health_messages"] == [health_message], "health response was truncated"
         health_message = original_health
-        _, interfaces = rpc("tailscale_tsnets", [1])
-        assert len(interfaces["interfaces"]) == 2, interfaces
+        assert (status["ips"], status["lan"], status["traffic"]) == (["100.64.0.1", "fd7a:115c:a1e0::1"], "192.0.2.0/24", {"rx": 43195698, "tx": 3914488}), status
+        _, listed = rpc("tailscale_peers")
+        assert [peer["path"] for peer in listed["peers"]] == ["direct", "relay", "derp", "idle", "offline"] and "ping" not in listed, listed
+        _, pinged = rpc("tailscale_peers", ["nFixture3CNTRL"])
+        assert pinged["ping"] == {"id": "nFixture3CNTRL", "ms": 12.3}, pinged
+        assert rpc("tailscale_peers", ["../../etc"])[1] == {"schema": 1, "error": "invalid_action"}
+        # A large tailnet: the list is cut at 200 devices, and httpdb passes it on whole.
+        devices = 230
+        _, many = rpc("tailscale_peers", ["nFixture0CNTRL"])
+        assert (len(many["peers"]), many["more"], many["ping"]["ms"]) == (200, 30, 12.3), (len(many["peers"]), many["more"])
+        assert len({peer["id"] for peer in many["peers"]}) == 200 and sum(peer["path"] == "offline" for peer in many["peers"]) == 16, many["more"]
+        devices = 5
         _, missing = rpc("tailscale_job", ["999999"])
         assert missing["state"] == "unknown" and missing["operation_busy"] is False, missing
         _, invalid = rpc("tailscale_config", ["invalid"])
@@ -369,64 +411,49 @@ sys.exit(7)
             job("tailscale_core", [operation], "failed")
         # The deterministic disabled configuration exercises writes and the
         # normal lock/job path without starting a real network daemon.
-        job("tailscale_config", ["web_submit", "0111101"])
-        config = json.loads(request_http("/_api/tailscale_"))["result"][0]
-        assert config["tailscale_enable"] == "0", config
         def wire_routes(value):
             return "b64." + base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
-        job("tailscale_config", ["web_submit", "0111101111", wire_routes("192.0.2.0/24,2001:0DB8:ABCD::/48")])
-        config = json.loads(request_http("/_api/tailscale_"))["result"][0]
-        assert config["tailscale_accept_dns"] == "1" and config["tailscale_custom_routes_enable"] == "1", config
+        def saved():
+            return json.loads(request_http("/_api/tailscale_"))["result"][0]
+        job("tailscale_config", ["web_submit", "01111011110110", wire_routes("192.0.2.0/24,2001:0DB8:ABCD::/48")])
+        config = saved()
+        names = ("enable", "ipv4_enable", "ipv6_enable", "advertise_routes", "accept_routes", "exit_node", "watchdog_enable", "accept_dns",
+                 "custom_routes_enable", "app_connector", "accept_routes_lan", "app_connector_periodic", "proxy_compat", "relay_enable")
+        assert "".join(config["tailscale_" + name] for name in names) == "01111011110110", config
         assert config["tailscale_custom_routes"] == "192.0.2.0/24,2001:db8:abcd::/48", config
-        assert config["tailscale_app_connector"] == "1", config
-        job("tailscale_config", ["web_submit", "011110111101", wire_routes(config["tailscale_custom_routes"])])
-        config = json.loads(request_http("/_api/tailscale_"))["result"][0]
-        assert config["tailscale_accept_routes_lan"] == "0" and config["tailscale_app_connector_periodic"] == "1", config
-        # A changed UDP port travels as a fourth parameter.
-        job("tailscale_config", ["web_submit", "011110111101", wire_routes(config["tailscale_custom_routes"]), "30000"])
-        config = json.loads(request_http("/_api/tailscale_"))["result"][0]
-        assert config["tailscale_port"] == "30000", config
-        _, bad_port = rpc("tailscale_config", ["web_submit", "011110111101", wire_routes(config["tailscale_custom_routes"]), "80"])
-        assert bad_port == {"accepted": False, "error": "invalid_port"}, bad_port
-        # Fourteen bits add the compatibility mode and the relay. A changed
-        # relay port is the fifth parameter, after "-" for an unchanged UDP port.
-        job("tailscale_config", ["web_submit", "01111011110101", wire_routes(config["tailscale_custom_routes"]), "-", "30001"])
-        config = json.loads(request_http("/_api/tailscale_"))["result"][0]
+        routes = wire_routes(config["tailscale_custom_routes"])
+        # A changed UDP port travels as a fourth parameter, a changed relay
+        # port as the fifth, after "-" for an unchanged UDP port.
+        job("tailscale_config", ["web_submit", "01111011110110", routes, "30000"])
+        assert saved()["tailscale_port"] == "30000", saved()
+        job("tailscale_config", ["web_submit", "01111011110101", routes, "-", "30001"])
+        config = saved()
         assert (config["tailscale_proxy_compat"], config["tailscale_relay_enable"], config["tailscale_relay_port"],
                 config["tailscale_port"]) == ("0", "1", "30001", "30000"), config
-        for relay_port, error in (("80", "invalid_relay_port"), ("30000", "relay_port_conflict")):
-            _, refused = rpc("tailscale_config", ["web_submit", "01111011110101", wire_routes(config["tailscale_custom_routes"]), "-", relay_port])
-            assert refused == {"accepted": False, "error": error}, refused
-        job("tailscale_config", ["web_submit", "0111101111", wire_routes(config["tailscale_custom_routes"])])
-        assert json.loads(request_http("/_api/tailscale_"))["result"][0] == config
-        job("tailscale_config", ["web_submit", "011110111", wire_routes(config["tailscale_custom_routes"])])
-        assert json.loads(request_http("/_api/tailscale_"))["result"][0] == config
-        job("tailscale_config", ["web_submit", "0111101"])
-        assert json.loads(request_http("/_api/tailscale_"))["result"][0] == config
         jobs_before = sorted(p.name for p in Path("/tmp/upload").glob("*.json"))
-        for params in (["web_submit", "0111101111"], ["web_submit", "0111101", "b64."], ["web_submit", "0111101111", "b64.", "30000", "extra"],
-                       ["web_submit", "01111011110", "b64."], ["web_submit", "01111011110101"], ["web_submit", "0111101111010", "b64."],
-                       ["web_submit", "01111011110101", "b64.", "-", "30001", "extra"]):
-            _, invalid_snapshot = rpc("tailscale_config", params)
-            assert invalid_snapshot == {"accepted": False, "error": "invalid_config_snapshot"}, invalid_snapshot
-        assert sorted(p.name for p in Path("/tmp/upload").glob("*.json")) == jobs_before
-        assert json.loads(request_http("/_api/tailscale_"))["result"][0] == config
-        _, bad_routes = rpc("tailscale_config", ["web_submit", "0111101111", wire_routes("192.0.2.1/24")])
+        for params, error in ((["80"], "invalid_port"), (["-", "80"], "invalid_relay_port"), (["-", "30000"], "relay_port_conflict")):
+            _, refused = rpc("tailscale_config", ["web_submit", "01111011110101", routes, *params])
+            assert refused == {"accepted": False, "error": error}, refused
+        for params in ([], ["01111011110101"], ["0111101"], ["0111101111", "b64."], ["011110111101", "b64."], ["0111101111010", "b64."],
+                       ["01111011110101", "b64.", "-", "30001", "extra"]):
+            _, invalid_snapshot = rpc("tailscale_config", ["web_submit", *params])
+            assert invalid_snapshot == {"accepted": False, "error": "invalid_config_snapshot"}, (params, invalid_snapshot)
+        _, bad_routes = rpc("tailscale_config", ["web_submit", "01111011110101", wire_routes("192.0.2.1/24")])
         assert bad_routes["accepted"] is False and bad_routes["error"] == "invalid_custom_routes", bad_routes
         assert "192.0.2.0/24" in bad_routes["detail"], bad_routes
         assert sorted(p.name for p in Path("/tmp/upload").glob("*.json")) == jobs_before
-        assert json.loads(request_http("/_api/tailscale_"))["result"][0] == config
-        job("tailscale_config", ["web_submit", "0111101000", wire_routes("")])
-        cleared = json.loads(request_http("/_api/tailscale_"))["result"][0]
+        assert saved() == config
+        job("tailscale_config", ["web_submit", "01111010001010", wire_routes("")])
+        cleared = saved()
         assert not cleared.get("tailscale_custom_routes"), cleared
-        assert cleared["tailscale_app_connector"] == "0", cleared
+        assert (cleared["tailscale_app_connector"], cleared["tailscale_relay_enable"]) == ("0", "0"), cleared
 
         # The preceding stop removes the socket, providing the real missing-
         # daemon path. Recreate only the test LocalAPI service afterwards.
         _, unavailable = rpc("tailscale_fettle")
         assert unavailable["backend_state"] == "Unavailable" and unavailable["error"] == "local_api_unavailable", unavailable
-        _, no_interfaces = rpc("tailscale_tsnets", [1])
-        assert no_interfaces == {"interfaces": []}, no_interfaces
+        assert (unavailable["ips"], unavailable["memory_kb"]) == ([], None), unavailable
+        assert rpc("tailscale_peers")[1] == {"schema": 1, "error": "local_api_unavailable"}
         server.shutdown()
         server.server_close()
         server = socketserver.UnixStreamServer("/tmp/tailscale3/tailscaled.sock", LocalAPI)

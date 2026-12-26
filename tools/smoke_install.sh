@@ -204,6 +204,18 @@ ts_pid_alive
 [ "$(ts_get "$RUN/start-status.json" ok)" = true ]
 case $(ts_get "$RUN/start-status.json" backend_state) in NeedsLogin|Starting) ;; *) exit 1;; esac
 [ -s "$RUN/daemon.log" ]
+# The daemon runs without log uploads, and its memory and the device list are
+# read from the real processes and LocalAPI.
+tr '\000' '\n' <"/proc/$(cat "$RUN/tailscaled.pid")/environ" | grep -qx 'TS_NO_LOGS_NO_SUPPORT=true'
+memory=$(ts_memory_kb)
+[ "$memory" -gt 20000 ] && [ "$memory" -lt 200000 ]
+ts_status_json >"$RUN/page-status.json"
+[ "$(ts_get "$RUN/page-status.json" lan)" = 192.0.2.0/24 ]
+[ "$(ts_get "$RUN/page-status.json" memory_kb)" -gt 20000 ]
+/bin/sh "$TSKS_ROOT/scripts/tailscale_peers" >"$RUN/peers.json"
+[ "$(ts_get "$RUN/peers.json" schema)" = 1 ]
+[ "$(ts_get "$RUN/peers.json" peers)" = '[]' ]
+[ "$(ts_get "$RUN/peers.json" backend_state)" = "$(ts_get "$RUN/start-status.json" backend_state)" ]
 # A user-requested disconnect persists through an automatic process recovery.
 ts_cli down
 ts_status_file "$RUN/disconnected.json"
@@ -257,7 +269,7 @@ old_core() {
 
 # The 64-bit HND package: install and reinstall; the universal package keeps
 # the installed 64-bit core; switching from a 32-bit core, refused while the
-# plugin is enabled; switching from the marketplace plugin's 32-bit core.
+# plugin is enabled.
 hnd64_cases() {
     root=$base/hnd64
     runs packages || return 0
@@ -292,12 +304,12 @@ hnd64_switch() {
     # An installed plugin, whose version registration the software center has
     # already deleted; enabled, so switching is refused.
     printf '1' >"$case_root/dbus/softcenter_module_${module}_install"
-    printf '3.5.0' >"$case_root/dbus/tailscale_version"
+    printf '3.6.0' >"$case_root/dbus/tailscale_version"
     printf '1' >"$case_root/dbus/tailscale_enable"
     refused "$case_root" 'hnd64 over an enabled 32-bit core' 2 '取消勾选「启用 Tailscale」'
     [ "$(readlink "$case_root/koolshare/tailscale/current")" = "cores/$OLD_NAME" ] || fail 'refused switch changed the core'
     [ -f "$case_root/koolshare/tailscale/cores/$OLD_NAME/tailscale.combined" ] || fail 'refused switch deleted a core'
-    [ "$(cat "$case_root/dbus/softcenter_module_${module}_version")" = 3.5.0 ] || fail 'refused switch lost the registration'
+    [ "$(cat "$case_root/dbus/softcenter_module_${module}_version")" = 3.6.0 ] || fail 'refused switch lost the registration'
     printf '0' >"$case_root/dbus/tailscale_enable"
     install "$case_root" 'hnd64 over a stopped 32-bit core'
     validate "$case_root"
@@ -307,20 +319,27 @@ hnd64_switch() {
     grep -q '已删除 1 个 32 位核心' "$case_root/install.log" || { cat "$case_root/install.log"; fail 'switch report'; }
     printf 'PASS hnd64 (arm64): switch from 32-bit refused while enabled, switch when stopped\n'
 }
-hnd64_legacy() {
-    root=$base/hnd64
-    case_root=$root/legacy32
-    prepare "$case_root" hnd64
-    mkdir -p "$case_root/old" "$case_root/koolshare/bin"
-    tar -xzf "/archives/${module}_${version}_universal.tar.gz" -C "$case_root/old" "$module/payload/arm/tailscale.combined"
-    cp -p "$case_root/old/$module/payload/arm/tailscale.combined" "$case_root/koolshare/bin/tailscale.combined"
-    ln -s tailscale.combined "$case_root/koolshare/bin/tailscale"
-    ln -s tailscale.combined "$case_root/koolshare/bin/tailscaled"
-    printf '2.0.0' >"$case_root/dbus/tailscale_version"
-    install "$case_root" 'hnd64 over the marketplace 32-bit core'
-    validate "$case_root"
-    [ ! -e "$case_root/koolshare/bin/tailscale.combined" ] || fail 'marketplace 32-bit core kept'
-    printf 'PASS hnd64 (arm64): switch from the marketplace core\n'
+# The marketplace plugin is installed: refused before any packaged program
+# runs, leaving its files and settings as they are.
+marketplace_case() {
+    case_root=$base/marketplace-$1
+    prepare "$case_root" "$1"
+    mkdir -p "$case_root/koolshare/bin" "$case_root/koolshare/scripts" "$case_root/koolshare/webs"
+    printf 'marketplace core\n' >"$case_root/koolshare/bin/tailscale.combined"
+    printf 'marketplace script\n' >"$case_root/koolshare/scripts/tailscale_config"
+    printf 'marketplace page\n' >"$case_root/koolshare/webs/Module_tailscale.asp"
+    printf '2.0.21' >"$case_root/dbus/tailscale_version"
+    printf '1' >"$case_root/dbus/tailscale_custom_routes"
+    printf '1' >"$case_root/dbus/softcenter_module_tailscale_install"
+    snapshot "$case_root/koolshare" >"$case_root/before.tree"
+    snapshot "$case_root/dbus" >"$case_root/before.config"
+    refused "$case_root" "$1 over the marketplace plugin" 1 '再到软件中心卸载'
+    snapshot "$case_root/koolshare" >"$case_root/after.tree"
+    snapshot "$case_root/dbus" >"$case_root/after.config"
+    cmp "$case_root/before.tree" "$case_root/after.tree" || fail 'refused install changed files'
+    cmp "$case_root/before.config" "$case_root/after.config" || fail 'refused install changed settings'
+    rm -rf "$case_root"
+    printf 'PASS %s: refused over the marketplace plugin, nothing changed\n' "$1"
 }
 # The lifecycle needs an installed package; a container running only the
 # lifecycle installs it first.
@@ -342,7 +361,7 @@ for platform do
         [ "$mode" != missing-od ] || continue
         hnd64_cases
         if runs switch; then hnd64_switch; fi
-        if runs legacy; then hnd64_legacy; fi
+        if runs refused; then marketplace_case hnd64; fi
         if [ "${TSKS_SMOKE_LIFECYCLE:-0}" = 1 ] && runs lifecycle; then
             lifecycle_on "$base/hnd64/hnd64" hnd64
             TSKS_SMOKE_LIFECYCLE=0
@@ -374,22 +393,7 @@ for platform do
         fi
     fi
     if [ "$mode" != missing-od ]; then
-        if runs legacy; then
-            # Import an actual combined core using the legacy on-disk layout.
-            # A stopped, disabled daemon avoids simulated process/TUN behavior.
-            case_root=$base/$platform/legacy
-            prepare "$case_root" "$platform"
-            mkdir -p "$case_root/koolshare/bin"
-            cp -p "$case_root/package/$module/payload/$arch/tailscale.combined" "$case_root/koolshare/bin/tailscale.combined"
-            ln -s tailscale.combined "$case_root/koolshare/bin/tailscale"
-            ln -s tailscale.combined "$case_root/koolshare/bin/tailscaled"
-            printf '2.0.0' >"$case_root/dbus/tailscale_version"
-            install "$case_root" "$platform (legacy migration)"
-            validate "$case_root"
-            [ "$("$case_root/koolshare/bin/tsks-helper" json-get "$case_root/koolshare/tailscale/current/descriptor.json" origin)" = legacy ] || fail 'legacy core was replaced'
-            [ ! -e "$case_root/koolshare/bin/tailscale.combined" ] || fail 'legacy combined file was not migrated'
-            printf 'PASS %s (%s): legacy migration\n' "$platform" "$arch"
-        fi
+        if runs refused; then marketplace_case "$platform"; fi
         if [ "$platform" = hnd ] && [ -f "/archives/${module}_${version}_hnd64.tar.gz" ] && runs refused; then
             # Refused before any packaged program runs on a 32-bit kernel.
             # A host that runs 32-bit programs natively may still report

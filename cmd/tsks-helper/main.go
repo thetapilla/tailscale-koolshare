@@ -168,6 +168,8 @@ func run(a []string) error {
 		return runStatus(a[1:])
 	case "netcheck":
 		return runNetcheck(a)
+	case "peers":
+		return runPeers(a)
 	case "connect":
 		if len(a) != 2 {
 			return errors.New("connect SOCKET")

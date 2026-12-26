@@ -61,6 +61,9 @@ func TestRelayStatus(t *testing.T) {
 		{"listening", `{"RelayServerPort":22913}`,
 			`{"UDPPort":22913,"Sessions":[{"Client1":{"Endpoints":["198.51.100.7:41641"]}},{"Client1":{}}]}`, 200,
 			`{"port":22913,"listening":true,"sessions":2}`},
+		// Not on the port the firewall opens for it.
+		{"elsewhere", `{"RelayServerPort":22913}`, `{"UDPPort":30000,"Sessions":[]}`, 200,
+			`{"port":22913,"listening":false,"sessions":0}`},
 		{"not-running", `{"RelayServerPort":22913}`, `{"UDPPort":null,"Sessions":null}`, 200,
 			`{"port":22913,"listening":false,"sessions":0}`},
 		{"no-endpoint", `{"RelayServerPort":22913}`, "404 page not found", 404,

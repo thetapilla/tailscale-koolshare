@@ -12,7 +12,7 @@ function element(tag = 'div') {
     return { tag, textContent: '', value: '', checked: false, disabled: false, style: {}, attrs: {}, children: [], events: {},
         setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; },
         appendChild(child) { this.children.push(child); }, removeChild(child) { this.children.splice(this.children.indexOf(child), 1); },
-        get firstChild() { return this.children[0]; } };
+        get firstChild() { return this.children[0]; }, getBoundingClientRect() { return { left: 0, width: 736 }; } };
 }
 function harness(initialStorage = {}) {
     let now = 1790000000000, timerId = 0, simultaneous = 0, maxSimultaneous = 0;
@@ -31,7 +31,8 @@ function harness(initialStorage = {}) {
         return { abort() { finish('abort'); } };
     };
     let confirmations = [];
-    const app = create({ $, document: { getElementById: id => nodes[id], createElement: element },
+    const page = { events: {}, hidden: false, getElementById: id => nodes[id], createElement: element, createElementNS: (space, tag) => element(tag) };
+    const app = create({ $, document: page,
         now: () => now, setTimeout: (fn, delay) => { timers.set(++timerId, { fn, at: now + delay }); return timerId; },
         clearTimeout: id => timers.delete(id), storage: {
             getItem: key => storage[key] || null, setItem: (key, value) => { storage[key] = value; }, removeItem: key => { delete storage[key]; }
@@ -66,7 +67,6 @@ function harness(initialStorage = {}) {
         app.init();
         reply(next(), [{ tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1' }], true);
         reply(next('tailscale_fettle'), status());
-        reply(next('tailscale_tsnets'), { interfaces: [] }, true);
         advance();
     }
     function click(id) { assert.equal(nodes[id].disabled, false, id + ' is disabled'); nodes[id].events.click(); advance(); }
@@ -77,7 +77,7 @@ function harness(initialStorage = {}) {
     function accept(request, string = false) { reply(request, { accepted: true, job_id: String(request.body.id) }, string); }
     function finishJob(request, state, extra = {}) { reply(request, { schema: 1, id: request.body.params[0], state, phase: 'done', message: 'Result', ...extra }); }
     return { app, nodes, requests, history, storage, confirmations, advance, next, reply, status, boot, click, change, rows, editRoute, removeRoute, accept, finishJob,
-        maxSimultaneous: () => maxSimultaneous, timers };
+        maxSimultaneous: () => maxSimultaneous, timers, page, now: () => now };
 }
 
 test('native page keeps menu, all four skins, fourteen options, two ports, and unique HTML IDs', () => {
@@ -85,12 +85,11 @@ test('native page keeps menu, all four skins, fourteen options, two ports, and u
     assert.equal(ids.length, new Set(ids).size);
     for (const key of ['enable', 'ipv4_enable', 'ipv6_enable', 'advertise_routes', 'accept_routes', 'exit_node', 'watchdog_enable', 'accept_dns', 'custom_routes_enable', 'app_connector', 'accept_routes_lan', 'app_connector_periodic', 'proxy_compat', 'relay_enable', 'port', 'relay_port']) { assert.ok(ids.includes('tailscale_' + key), key); }
     for (const skin of ['ASUSWRT', 'ROG', 'TUF', 'TS']) { assert.ok(html.includes('[skin=' + skin + ']')); }
+    // Every label and tab names an element of the page.
+    for (const match of html.matchAll(/\b(?:for|aria-controls|aria-labelledby)="([^"]+)"/g)) { assert.ok(ids.includes(match[1]), match[1]); }
     assert.match(html, /show_menu\(menu_hook\)/);
-    assert.match(html, /id="tailscale_exit_node"[^]*?<\/tr>\s*<tr><th><label for="tailscale_app_connector"/);
-    assert.match(html, /可能包含应用连接器自动加入的地址/);
-    assert.match(html, /仍由局域网共享或应用连接器负责的条目会继续宣告/);
     assert.doesNotMatch(html + source, /vx\.link|innerHTML|\.html\(|async\s*:\s*false|eval\(|document\.write/);
-    assert.ok(html.includes('rel="noopener noreferrer"'));
+    assert.equal([...html.matchAll(/target="_blank"/g)].length, [...html.matchAll(/target="_blank" rel="noopener noreferrer"/g)].length);
 });
 
 test('initial load uses bounded asynchronous same-origin requests and performs no auto update', () => {
@@ -98,7 +97,7 @@ test('initial load uses bounded asynchronous same-origin requests and performs n
     assert.equal(h.nodes.core_current.textContent, '1.102.4');
     assert.notEqual(h.nodes.core_current.textContent, h.nodes.plugin_version.textContent);
     assert.equal(h.nodes.core_update.disabled, false);
-    assert.deepEqual(h.history.map(r => r.body && r.body.method), [undefined, 'tailscale_fettle', 'tailscale_tsnets']);
+    assert.deepEqual(h.history.map(r => r.body && r.body.method), [undefined, 'tailscale_fettle']);
     for (const r of h.history) { assert.equal(r.settings.async, true); assert.equal(r.settings.timeout, 10000); }
     assert.equal(h.maxSimultaneous(), 1);
 });
@@ -112,7 +111,7 @@ test('core identity includes matching builds and the rollback target', () => {
     assert.equal(h.nodes.core_current.textContent, '1.104.1 (r1)');
     assert.equal(h.nodes.core_latest.textContent, '1.104.1 (r2)');
     assert.equal(h.nodes.core_update.disabled, false);
-    assert.equal(h.nodes.core_rollback_target.textContent, '将回退到 1.102.4（原版核心）');
+    assert.equal(h.nodes.core_rollback_target.textContent, '可回退到 1.102.4（原版核心）');
     assert.equal(h.nodes.core_rollback_target.style.display, '');
 });
 
@@ -125,7 +124,7 @@ test('same core after update is labelled and cannot be installed again', () => {
     assert.equal(h.nodes.core_current.textContent, '1.104.1 (r2)');
     assert.equal(h.nodes.core_latest.textContent, '1.104.1 (r2)（与当前核心相同）');
     assert.equal(h.nodes.core_update.disabled, true);
-    assert.equal(h.nodes.core_rollback_target.textContent, '将回退到 1.104.1 (r1)');
+    assert.equal(h.nodes.core_rollback_target.textContent, '可回退到 1.104.1 (r1)');
 });
 
 test('mismatched running versions never inherit a descriptor build and legacy builds are identified', () => {
@@ -157,60 +156,58 @@ test('only the strict backend update decision enables installation', () => {
 test('an authorization URL arriving after the start task appears on the next status poll', () => {
     const h = harness(); h.app.init(); h.reply(h.next(), [{ tailscale_enable: '1' }]);
     h.reply(h.next('tailscale_fettle'), h.status({ backend_state: 'NeedsLogin', online: false, auth_url: '' }));
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+ h.advance();
     assert.equal(h.nodes.auth_link.style.display, 'none');
     h.advance(5000);
     h.reply(h.next('tailscale_fettle'), h.status({ backend_state: 'NeedsLogin', online: false,
         auth_url: 'https://login.tailscale.com/a/delayed-test' })); h.advance();
     assert.equal(h.nodes.auth_link.style.display, '');
     assert.equal(h.nodes.auth_link.attrs.href, 'https://login.tailscale.com/a/delayed-test');
-    assert.deepEqual(h.history.filter(r => r.body).map(r => r.body.method), ['tailscale_fettle', 'tailscale_tsnets', 'tailscale_fettle']);
+    assert.deepEqual(h.history.filter(r => r.body).map(r => r.body.method), ['tailscale_fettle', 'tailscale_fettle']);
 });
 
-test('config errors retry; empty interfaces continue polling and stale status disables core changes', () => {
+test('config errors retry; a stale status disables core changes', () => {
     const h = harness(); h.app.init();
     h.next().finish('timeout'); h.advance(3000);
-    // Other read-only polling can proceed while settings retry.
-    while (h.requests[0] && h.requests[0].body) {
-        const r = h.next(); h.reply(r, r.body.method === 'tailscale_fettle' ? h.status() : { interfaces: [] }); h.advance();
-    }
+    // The status poll proceeds while settings retry.
+    while (h.requests[0] && h.requests[0].body) { h.reply(h.next('tailscale_fettle'), h.status()); h.advance(); }
     assert.match(h.nodes.connection_notice.textContent, /设置.*重试/);
+    assert.equal(h.nodes.connection_notice.style.display, '');
     assert.match(h.nodes.settings_notice.textContent, /读取设置失败/);
     h.reply(h.next(), [{ tailscale_enable: '1' }]); h.advance();
+    assert.equal(h.nodes.connection_notice.style.display, 'none');
     h.advance(5000);
-    let r = h.next(); assert.equal(r.body.method, 'tailscale_fettle'); r.finish('timeout'); h.advance();
+    h.next('tailscale_fettle').finish('timeout'); h.advance();
     assert.equal(h.nodes.core_update.disabled, true);
     assert.match(h.nodes.connection_notice.textContent, /重试/);
     h.advance(5000);
-    r = h.next('tailscale_fettle'); h.reply(r, ''); h.advance();
-    h.advance(1000);
-    r = h.next('tailscale_tsnets'); h.reply(r, { interfaces: [] }); h.advance();
-    assert.match(h.nodes.interfaces_notice.textContent, /自动刷新/);
+    h.reply(h.next('tailscale_fettle'), ''); h.advance();
+    assert.equal(h.nodes.core_update.disabled, true);
     assert.equal(h.maxSimultaneous(), 1);
 });
 
 test('an initial malformed response replaces loading labels and clears after valid status arrives', () => {
     const h = harness(); h.app.init(); h.reply(h.next(), [{ tailscale_enable: '1' }]);
     h.next('tailscale_fettle').finish('parsererror'); h.advance();
-    for (const field of ['plugin_version', 'core_current', 'daemon_state', 'tailnet_state', 'monitoring_state', 'watchdog_recovery']) {
+    for (const field of ['plugin_version', 'core_current', 'daemon_state', 'watchdog_recovery']) {
         assert.doesNotMatch(h.nodes[field].textContent, /正在读取/);
         assert.match(h.nodes[field].textContent, /无法读取/);
     }
     assert.match(h.nodes.connection_notice.textContent, /返回的状态内容无法读取/);
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance(5000);
+ h.advance(5000);
     h.reply(h.next('tailscale_fettle'), h.status()); h.advance();
     assert.equal(h.nodes.connection_notice.textContent, '');
-    assert.equal(h.nodes.daemon_state.textContent, '运行中');
+    assert.equal(h.nodes.daemon_state.textContent, '运行中，已连接 Tailnet');
     assert.equal(h.nodes.core_update.disabled, false);
 });
 
-test('slow repeated config and status failures cannot starve interface polling', () => {
+test('slow repeated config failures cannot starve the status poll', () => {
     const h = harness(); h.app.init();
     h.advance(10000); h.next().finish('timeout'); h.advance();
-    const status = h.next('tailscale_fettle'); h.advance(10000); status.finish('timeout');
-    const interfaces = h.next('tailscale_tsnets'); h.reply(interfaces, { interfaces: [] }); h.advance();
+    h.reply(h.next('tailscale_fettle'), h.status()); h.advance(3000);
+    h.next().finish('timeout'); h.advance(3000);
+    h.reply(h.next('tailscale_fettle'), h.status());
     assert.match(h.nodes.settings_notice.textContent, /读取设置失败/);
-    assert.match(h.nodes.interfaces_notice.textContent, /自动刷新/);
     assert.equal(h.maxSimultaneous(), 1);
 });
 
@@ -256,14 +253,14 @@ test('busy rejection releases controls and preserves draft settings', () => {
     h.reply(write, { accepted: false, error: 'busy' }); h.advance();
     assert.equal(h.nodes.apply_settings.disabled, false);
     assert.equal(h.nodes.tailscale_accept_routes.checked, true);
-    assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+    assert.match(h.nodes.settings_notice.textContent, /还没应用/);
     assert.equal(h.storage.tailscale3_pending, undefined);
 });
 
 test('switch only edits the draft; Apply submits once and locks concurrent changes', () => {
     const h = harness(); h.boot(); h.change('tailscale_enable', false);
     assert.equal(h.requests.length, 0);
-    assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+    assert.match(h.nodes.settings_notice.textContent, /还没应用/);
     h.click('apply_settings');
     assert.equal(h.nodes.settings_notice.textContent, '正在提交设置…');
     const write = h.next('tailscale_config');
@@ -279,20 +276,22 @@ test('switch only edits the draft; Apply submits once and locks concurrent chang
     assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 1);
 });
 
-test('status, interfaces, log and messages are plain text; auth URLs are tightly constrained', () => {
+test('status, addresses, log and messages are plain text; auth URLs are tightly constrained', () => {
     const h = harness(); h.app.init(); h.reply(h.next(), [{}]);
     const xss = '<img src=x onerror=alert(1)>';
-    h.reply(h.next('tailscale_fettle'), h.status({ core_version: xss, health_messages: [xss], auth_url: 'javascript:alert(1)' }));
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [{ if: xss, ip: xss, rx: xss, tx: xss }] }); h.advance();
+    h.reply(h.next('tailscale_fettle'), h.status({ core_version: xss, health_messages: [xss], auth_url: 'javascript:alert(1)', ips: [xss], lan: xss, backend_state: xss, traffic: { rx: xss, tx: xss }, memory_kb: xss }));
     assert.equal(h.nodes.core_current.textContent, xss);
     assert.equal(h.nodes.health_messages.textContent, xss);
-    assert.equal(h.nodes.interfaces_body.children[0].children[0].textContent, xss);
+    assert.equal(h.nodes.own_addresses.children[0].textContent, xss);
+    assert.equal(h.nodes.lan_cidr.textContent, xss);
+    assert.equal(h.nodes.traffic_rx.textContent, '—');
+    assert.equal(h.nodes.daemon_state.textContent, '状态未知（' + xss + '）');
     assert.equal(h.nodes.auth_link.attrs.href, undefined);
     const good = 'https://login.tailscale.com/a/123abc';
     assert.equal(h.app.safeAuth(good), good);
     for (const unsafe of ['//login.tailscale.com/a/a', 'http://login.tailscale.com/a/a', 'https://login.tailscale.com.evil/a', 'https://login.tailscale.com@evil/a', 'https://login.tailscale.com:443/a', 'https://login.tailscale.com\\@evil/a', 'https://login.tailscale.com/a/\n', 'https://evil.com']) { assert.equal(h.app.safeAuth(unsafe), ''); }
     h.click('run_status'); const write = h.next('tailscale_status'); h.accept(write);
-    h.finishJob(h.next('tailscale_job'), 'success', { message: xss, log_url: 'https://evil.com/payload' });
+    h.finishJob(h.next('tailscale_job'), 'failed', { message: xss, log_url: 'https://evil.com/payload' });
     const log = h.next(); log.finish(null, xss); h.advance();
     assert.equal(h.nodes.task_log.value, xss);
     assert.equal(h.nodes.job_message.textContent, xss);
@@ -331,9 +330,9 @@ test('request IDs wrap within the eight-digit httpdb limit', () => {
         h = harness();
     } finally { Math.random = random; }
     h.boot();
-    assert.deepEqual(h.history.filter(r => r.body).map(r => r.body.id), [99999999, 1]);
+    assert.deepEqual(h.history.filter(r => r.body).map(r => r.body.id), [99999999]);
     h.click('run_status'); const request = h.next('tailscale_status');
-    assert.equal(request.body.id, 2);
+    assert.equal(request.body.id, 1);
     h.accept(request); h.finishJob(h.next('tailscale_job'), 'success'); h.advance();
     assert.equal(h.nodes.apply_settings.disabled, false);
 });
@@ -354,7 +353,7 @@ test('diagnostics completion preserves unsaved option changes and retries missin
     h.accept(h.next('tailscale_diagnostics')); h.finishJob(h.next('tailscale_job'), 'success');
     h.next().finish('error'); h.advance();
     assert.equal(h.nodes.tailscale_accept_routes.checked, true);
-    assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+    assert.match(h.nodes.settings_notice.textContent, /还没应用/);
     assert.equal(h.nodes.log_retry.style.display, '');
 });
 
@@ -368,7 +367,7 @@ test('a resumed diagnostic still loads settings correctly before it finishes', (
     h.next().finish(null, 'working');
     h.reply(h.next(), [{ tailscale_enable: '1', tailscale_accept_routes: '1', tailscale_watchdog_enable: '1' }]);
     h.reply(h.next('tailscale_fettle'), h.status());
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance(1500);
+ h.advance(1500);
     h.finishJob(h.next('tailscale_job'), 'success'); h.advance();
     assert.equal(h.nodes.tailscale_enable.checked, true);
     assert.equal(h.nodes.tailscale_accept_routes.checked, true);
@@ -382,7 +381,7 @@ test('a missing resumed task releases tracking only after the backend proves idl
     h.finishJob(h.next('tailscale_job'), 'unknown', { id: '34568', operation_busy: false });
     assert.equal(h.nodes.apply_settings.disabled, true);
     h.reply(h.next(), [{ tailscale_enable: '1' }]); h.reply(h.next('tailscale_fettle'), h.status());
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance(3000);
+ h.advance(3000);
     h.finishJob(h.next('tailscale_job'), 'unknown', { operation_busy: true });
     assert.equal(h.nodes.apply_settings.disabled, true);
     h.advance(3000);
@@ -393,10 +392,10 @@ test('a missing resumed task releases tracking only after the backend proves idl
     assert.equal(h.storage.tailscale3_pending, undefined);
     assert.equal(h.nodes.job_state.textContent, '任务结果无法确认');
     h.reply(h.next(), [{ tailscale_enable: '0' }]); h.reply(h.next('tailscale_fettle'), h.status({ enabled: false }));
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+ h.advance();
     assert.equal(h.nodes.apply_settings.disabled, false);
     assert.equal(h.nodes.tailscale_enable.checked, false);
-    assert.ok(h.history.filter(r => r.body).every(r => ['tailscale_job', 'tailscale_fettle', 'tailscale_tsnets'].includes(r.body.method)));
+    assert.ok(h.history.filter(r => r.body).every(r => ['tailscale_job', 'tailscale_fettle'].includes(r.body.method)));
 });
 
 test('long unknown task pauses with explicit resume and never unlocks writes or guesses success', () => {
@@ -426,7 +425,7 @@ test('job success words in an ordinary log cannot complete an operation', () => 
 test('core management remains available when structured status says the daemon is stopped', () => {
     const h = harness(); h.app.init(); h.reply(h.next(), [{ tailscale_enable: '0' }]);
     h.reply(h.next('tailscale_fettle'), h.status({ enabled: false, backend_state: 'Unavailable', online: null, error: 'local_api_unavailable' }));
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+ h.advance();
     assert.equal(h.nodes.core_update.disabled, false);
     assert.equal(h.nodes.core_rollback.disabled, false);
     assert.equal(h.nodes.tailscale_enable.checked, false);
@@ -458,9 +457,8 @@ test('display uses reported versions and formats recovery attempts as local time
         watchdog: { enabled: true, last_recovery: String(stamp), count_24h: 2 } }));
     assert.equal(h.nodes.plugin_version.textContent, '3.2.1');
     assert.equal(h.nodes.watchdog_recovery.textContent,
-        `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}（本地时间）`);
-    assert.match(h.nodes.watchdog_state.textContent, /尝试恢复 2 次/);
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance(5000);
+        `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`);
+    h.advance(5000);
     h.reply(h.next('tailscale_fettle'), h.status({ plugin_version: '',
         watchdog: { enabled: false, last_recovery: '<script>bad</script>', count_24h: 0 } }));
     assert.equal(h.nodes.plugin_version.textContent, '版本未知');
@@ -473,8 +471,8 @@ test('disabled service is explained without treating an absent daemon as a conne
         online: null, error: 'local_api_unavailable' }));
     assert.equal(h.nodes.daemon_state.textContent, '未启用');
     assert.equal(h.nodes.connection_notice.textContent, '');
-    assert.equal(h.nodes.watchdog_recovery.textContent, '暂无记录');
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance(5000);
+    assert.equal(h.nodes.watchdog_recovery.textContent, '没有');
+ h.advance(5000);
     h.reply(h.next('tailscale_fettle'), h.status({ backend_state: 'Unavailable', error: 'local_api_unavailable' }));
     assert.equal(h.nodes.daemon_state.textContent, '暂时无法读取');
     assert.match(h.nodes.connection_notice.textContent, /诊断摘要/);
@@ -488,7 +486,7 @@ test('rejected settings explain the next step and keep machine phases out of use
     assert.doesNotMatch(h.nodes.job_message.textContent, /invalid_config_snapshot/);
     h.click('core_check'); h.accept(h.next('tailscale_core'));
     h.finishJob(h.next('tailscale_job'), 'failed', { message: '', phase: 'internal_phase' });
-    assert.match(h.nodes.job_message.textContent, /操作日志/);
+    assert.equal(h.nodes.job_message.textContent, '原因见日志');
     assert.doesNotMatch(h.nodes.job_message.textContent, /internal_phase/);
 });
 
@@ -502,7 +500,7 @@ function reach(h, method) {
         if (!request.body && request.settings.url.startsWith('/_temp/')) { request.finish(null, 'working'); }
         else if (request.body && request.body.method === 'tailscale_job') { h.finishJob(request, 'running', { phase: 'accepted' }); }
         else if (request.body && request.body.method === 'tailscale_fettle') { h.reply(request, h.status()); }
-        else if (request.body && request.body.method === 'tailscale_tsnets') { h.reply(request, { interfaces: [] }); }
+        else if (request.body && request.body.method === 'tailscale_peers') { h.reply(request, { schema: 1, error: 'local_api_unavailable' }); }
         else { assert.fail('Unexpected request while awaiting ' + method + ': ' + request.settings.url); }
     }
     assert.fail('Timed out awaiting ' + method);
@@ -510,7 +508,7 @@ function reach(h, method) {
 function stoppedBoot(h) {
     h.app.init(); h.reply(h.next(), [{ tailscale_enable: '0', tailscale_ipv4_enable: '1' }]);
     h.reply(h.next('tailscale_fettle'), h.status({ enabled: false, backend_state: 'Unavailable', online: null, error: 'local_api_unavailable' }));
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+ h.advance();
 }
 const unavailable = { enabled: true, backend_state: 'Unavailable', online: null, monitoring_available: false, error: 'local_api_unavailable' };
 
@@ -520,7 +518,7 @@ test('all draft options including enable are applied in one snapshot and reverti
     assert.equal(h.nodes.settings_notice.textContent, '');
     h.change('tailscale_enable', false); h.change('tailscale_exit_node', true);
     assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 0);
-    assert.equal(h.nodes.daemon_state.textContent, '运行中');
+    assert.equal(h.nodes.daemon_state.textContent, '运行中，已连接 Tailnet');
     h.click('apply_settings');
     const write = h.next('tailscale_config');
     assert.deepEqual(write.body.params, ['web_submit', '01100110001010', 'b64.']);
@@ -538,7 +536,6 @@ test('accepted configuration transitions show lifecycle progress and failed appl
         h.reply(reach(h, 'tailscale_fettle'), h.status(unavailable));
         assert.equal(h.nodes.connection_notice.textContent, '', intent);
         assert.equal(h.nodes.daemon_state.textContent, { start: '正在启动…', stop: '正在停止…', apply: '正在应用设置…' }[intent]);
-        assert.equal(h.nodes.tailnet_state.textContent, '等待操作完成');
         assert.equal(h.nodes.settings_notice.textContent, '正在应用设置…');
         h.finishJob(reach(h, 'tailscale_job'), 'failed');
         assert.match(h.nodes.connection_notice.textContent, /诊断摘要/);
@@ -546,7 +543,7 @@ test('accepted configuration transitions show lifecycle progress and failed appl
         assert.equal(config.settings.url, '/_api/tailscale_');
         h.reply(config, [{ tailscale_enable: intent === 'start' ? '0' : '1' }]);
         assert.equal(h.nodes.tailscale_enable.checked, intent !== 'stop');
-        assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+        assert.match(h.nodes.settings_notice.textContent, /还没应用/);
     }
 });
 
@@ -603,11 +600,10 @@ test('reload recovers task intent and preserves a rejected draft even if interme
     h.reply(h.next('tailscale_fettle'), h.status(unavailable));
     assert.equal(h.nodes.daemon_state.textContent, '正在启动…');
     assert.equal(h.nodes.settings_notice.textContent, '正在应用设置…');
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
     h.finishJob(reach(h, 'tailscale_job'), 'failed');
     h.reply(reach(h, '/_api/tailscale_'), [{ tailscale_enable: '0', tailscale_ipv4_enable: '1' }]);
     assert.equal(h.nodes.tailscale_enable.checked, true);
-    assert.equal(h.nodes.settings_notice.textContent, '设置尚未应用');
+    assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
     assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 0);
 });
 
@@ -620,7 +616,7 @@ test('a queued Apply retains its lifecycle intent when an earlier status respons
     assert.equal(h.nodes.connection_notice.textContent, '');
     h.reply(h.next('tailscale_config'), { accepted: false, error: 'busy' });
     assert.match(h.nodes.connection_notice.textContent, /诊断摘要/);
-    assert.equal(h.nodes.settings_notice.textContent, '设置尚未应用');
+    assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
 });
 
 test('unconfirmed or expired jobs cannot continue suppressing service errors', () => {
@@ -634,7 +630,7 @@ test('unconfirmed or expired jobs cannot continue suppressing service errors', (
     assert.equal(h.nodes.settings_notice.textContent, '正在确认设置结果…');
 });
 
-test('DNS and custom routes are independent draft settings in a twelve-bit submission', () => {
+test('DNS and custom routes are independent draft settings of one submission', () => {
     const h = harness(); h.boot();
     assert.equal(h.nodes.tailscale_accept_dns.checked, false);
     assert.equal(h.nodes.custom_routes_editor.style.display, 'none');
@@ -660,7 +656,7 @@ test('route edits compare the trimmed nonempty list, preserve collapsed rows, an
     h.editRoute(0, '192.168.60.0/24'); h.change('tailscale_custom_routes_enable', false);
     assert.equal(h.nodes.custom_routes_editor.style.display, 'none');
     assert.equal(h.rows()[0].input.value, '192.168.60.0/24');
-    assert.equal(h.nodes.settings_notice.textContent, '设置尚未应用');
+    assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
     h.change('tailscale_custom_routes_enable', true);
     assert.equal(h.rows()[0].input.value, '192.168.60.0/24');
     h.click('custom_routes_add'); h.editRoute(1, '2001:db8::/64'); h.removeRoute(0);
@@ -701,63 +697,68 @@ test('format hints do not block backend validation and invalid detail is safe te
     assert.equal(h.nodes.apply_settings.disabled, false);
     h.editRoute(2, '119.188.240.179/32');
     assert.equal(h.rows()[2].input.attrs['aria-invalid'], undefined);
-    assert.equal(h.nodes.settings_notice.textContent, '设置尚未应用');
+    assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
 });
 
-test('reloading a nine-bit task restores its route draft through failure and config reload', () => {
-    const saved = { id: '64531', method: 'tailscale_config', draft: '111000111', routes: '192.168.60.0/24,2001:db8::/64', intent: 'apply' };
+test('reloading a task restores its switches and route draft through failure and config reload', () => {
+    const saved = { id: '64531', method: 'tailscale_config', draft: '11100011101010', routes: '192.168.60.0/24,2001:db8::/64', intent: 'apply' };
+    const persisted = { tailscale_enable: '1', tailscale_accept_dns: '0', tailscale_custom_routes_enable: '0', tailscale_custom_routes: '10.20.0.0/16' };
     const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
     h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
-    h.reply(h.next(), [{ tailscale_enable: '1', tailscale_accept_dns: '0', tailscale_custom_routes_enable: '0', tailscale_custom_routes: '10.20.0.0/16' }]);
-    h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
+    h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status());
     assert.equal(h.nodes.tailscale_accept_dns.checked, true);
     assert.equal(h.nodes.tailscale_custom_routes_enable.checked, true);
     assert.deepEqual(h.rows().map(row => row.input.value), ['192.168.60.0/24', '2001:db8::/64']);
     h.finishJob(reach(h, 'tailscale_job'), 'failed');
-    h.reply(reach(h, '/_api/tailscale_'), [{ tailscale_enable: '1', tailscale_accept_dns: '0', tailscale_custom_routes_enable: '0', tailscale_custom_routes: '10.20.0.0/16' }]);
+    h.reply(reach(h, '/_api/tailscale_'), [persisted]);
     assert.equal(h.nodes.tailscale_accept_dns.checked, true);
     assert.deepEqual(h.rows().map(row => row.input.value), ['192.168.60.0/24', '2001:db8::/64']);
-    assert.equal(h.nodes.settings_notice.textContent, '设置尚未应用');
+    assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
+    h.click('apply_settings');
+    assert.equal(reach(h, 'tailscale_config').body.params[1], saved.draft);
 });
 
-test('legacy seven-bit task drafts preserve the new configuration values read from the backend', () => {
-    const saved = { id: '64532', method: 'tailscale_config', draft: '1110001', intent: 'apply' };
-    const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
-    h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
-    const persisted = { tailscale_enable: '0', tailscale_accept_dns: '1', tailscale_custom_routes_enable: '1', tailscale_custom_routes: '10.20.0.0/16' };
-    h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
-    assert.equal(h.nodes.tailscale_enable.checked, true);
-    assert.equal(h.nodes.tailscale_accept_dns.checked, true);
-    assert.equal(h.nodes.tailscale_custom_routes_enable.checked, true);
-    assert.equal(h.rows()[0].input.value, '10.20.0.0/16');
-    h.finishJob(reach(h, 'tailscale_job'), 'failed'); h.reply(reach(h, '/_api/tailscale_'), [persisted]);
-    assert.equal(h.nodes.tailscale_accept_dns.checked, true);
-    assert.equal(h.rows()[0].input.value, '10.20.0.0/16');
-    h.click('apply_settings'); const write = reach(h, 'tailscale_config');
-    assert.deepEqual(write.body.params, ['web_submit', '11100011101010', wire('10.20.0.0/16')]);
+test('a draft of another width, left by an older page, is dropped for the saved settings', () => {
+    for (const draft of ['1110001', '111000111', '1110001111', '111000111010', '111000111010101']) {
+        const saved = { id: '64532', method: 'tailscale_config', draft, routes: '192.168.60.0/24', intent: 'apply' };
+        const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
+        h.finishJob(h.next('tailscale_job'), 'failed'); h.next().finish(null, 'failed');
+        h.reply(h.next(), [{ tailscale_enable: '0', tailscale_accept_dns: '1', tailscale_custom_routes: '10.20.0.0/16' }]); h.advance();
+        assert.equal(h.nodes.tailscale_enable.checked, false, draft);
+        assert.equal(h.nodes.tailscale_accept_dns.checked, true);
+        assert.equal(h.rows()[0].input.value, '10.20.0.0/16');
+        assert.equal(h.nodes.settings_notice.textContent, '');
+    }
 });
 
 test('route baseline loads saved rows and successful normalization replaces the draft', () => {
     const h = harness(); h.app.init();
     const persisted = { tailscale_custom_routes_enable: '1', tailscale_custom_routes: '2001:db8::/64' };
-    h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+    h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.advance();
     assert.equal(h.nodes.settings_notice.textContent, '');
     h.editRoute(0, ' 2001:db8::/64 '); assert.equal(h.nodes.settings_notice.textContent, '');
-    h.editRoute(0, '2001:DB8::/64'); assert.equal(h.nodes.settings_notice.textContent, '设置尚未应用');
+    h.editRoute(0, '2001:DB8::/64'); assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
     h.click('apply_settings'); h.accept(h.next('tailscale_config')); h.finishJob(h.next('tailscale_job'), 'success');
     h.reply(reach(h, '/_api/tailscale_'), [persisted]);
     assert.equal(h.rows()[0].input.value, '2001:db8::/64'); assert.equal(h.nodes.settings_notice.textContent, '');
 });
 
-test('route status states what is advertised and primary without guessing approval', () => {
+test('advertised routes are split into those in effect and those waiting', () => {
     const h = harness(); h.app.init(); h.reply(h.next(), [{}]);
-    h.reply(h.next('tailscale_fettle'), h.status({ routes: { advertised: ['192.168.60.0/24', '<script>route</script>'], primary: [] } }));
-    assert.equal(h.nodes.routes_advertised.textContent, '192.168.60.0/24、<script>route</script>');
-    assert.equal(h.nodes.routes_primary.textContent, '无');
-    assert.equal(h.nodes.routes_status.style.display, '');
-    assert.doesNotMatch(h.nodes.routes_status.textContent, /待批准|未批准/);
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance(5000);
-    h.reply(h.next('tailscale_fettle'), h.status()); assert.equal(h.nodes.routes_status.style.display, 'none');
+    const shown = () => [h.nodes.routes_effective_row.style.display === '' ? h.nodes.routes_effective.textContent : null,
+        h.nodes.routes_waiting_row.style.display === '' ? h.nodes.routes_waiting.textContent : null];
+    for (const [routes, expected] of [
+        [{ advertised: ['192.168.60.0/24', '192.168.61.0/24'], primary: ['192.168.60.0/24', '192.168.61.0/24'] }, ['192.168.60.0/24、192.168.61.0/24', null]],
+        [{ advertised: ['192.168.60.0/24', '<script>route</script>'], primary: ['192.168.60.0/24'] }, ['192.168.60.0/24', '<script>route</script>']],
+        [{ advertised: ['192.168.60.0/24'], primary: [] }, [null, '192.168.60.0/24']],
+        [{ advertised: [], primary: [] }, [null, null]],
+        ['bad', [null, null]]
+    ]) {
+        h.reply(reach(h, 'tailscale_fettle'), h.status({ routes }));
+        assert.deepEqual(shown(), expected, JSON.stringify(routes));
+    }
+    // A route without the primary role may be approved and held by another device.
+    assert.match(html, /可能还没批准，或由其他设备承担/);
 });
 
 test('a backend error inside a pasted comma-separated row highlights the original input', () => {
@@ -780,7 +781,7 @@ test('route transport uses UTF-8 base64url for invalid Unicode text and a nonemp
 
 test('an oversized rejected draft is preserved for correction within the editor row limit', () => {
     const routes = Array.from({ length: 34 }, (_, index) => '192.168.' + index + '.0/24').join(',');
-    const h = harness({ tailscale3_pending: JSON.stringify({ id: '64325', method: 'tailscale_config', draft: '111000111', routes }) });
+    const h = harness({ tailscale3_pending: JSON.stringify({ id: '64325', method: 'tailscale_config', draft: '11100011101010', routes }) });
     h.app.init();
     assert.equal(h.rows().length, 32);
     assert.equal(h.rows().map(row => row.input.value).join(','), routes);
@@ -805,26 +806,24 @@ test('httpdb explicitly rejects an oversized settings request without creating a
 
 test('remote routes are named for what they accept and say which devices use them', () => {
     assert.match(html, /<label for="tailscale_accept_routes">接受远程路由<\/label>/);
-    assert.match(html, /<label class="ts_advanced" for="tailscale_accept_routes_lan"><input id="tailscale_accept_routes_lan" type="checkbox" checked="checked" disabled="disabled" \/> 局域网设备也使用<\/label>/);
-    assert.match(html, /<label class="ts_advanced" for="tailscale_app_connector_periodic"><input id="tailscale_app_connector_periodic" type="checkbox" disabled="disabled" \/> 定期学习<\/label>/);
-    assert.match(html, /对方看到的来源是本机；固件不支持 IPv6 地址转换时，IPv6 网段除外。取消后只有本机使用，局域网设备访问这些网段时不经过 Tailnet。/);
-    assert.match(html, /本机只从经过它的 DNS 查询中学习地址/);
-    assert.match(html, /每 30 分钟自己查询一次分配的域名/);
-    // Neither claim holds without conditions: a LAN device's own lookups never
-    // reach the connector, and the sub-option decides whether LAN devices use routes.
-    assert.doesNotMatch(html, /访问远程局域网|允许本机和局域网设备访问|也能经已宣告的地址访问/);
+    assert.match(html, /<input id="tailscale_accept_routes_lan" type="checkbox" checked="checked" disabled="disabled" \/> 局域网设备也使用<\/label>/);
+    assert.match(html, /<input id="tailscale_app_connector_periodic" type="checkbox" disabled="disabled" \/> 定期学习<\/label>/);
+    // Details live in the guide; the page links it.
+    assert.match(html, /<a href="https:\/\/github\.com\/thetapilla\/tailscale-koolshare\/blob\/main\/docs\/USER-GUIDE\.md"[^>]*>使用说明<\/a>/);
+    const help = [...html.matchAll(/<div class="ts_help[^"]*">([^<]*)/g)].map(m => m[1]).join('');
+    assert.ok(help.length < 420, help.length + ' characters of help');
 });
 
 test('the LAN option follows remote routes and is on unless saved off', () => {
     const h = harness(); h.app.init();
     h.reply(h.next(), [{ tailscale_enable: '1', tailscale_accept_routes: '1' }]);
-    h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+    h.reply(h.next('tailscale_fettle'), h.status()); h.advance();
     // Unset reads as the backend default instead of a change waiting to apply.
     assert.equal(h.nodes.tailscale_accept_routes_lan.checked, true);
     assert.equal(h.nodes.tailscale_accept_routes_lan.disabled, false);
     assert.equal(h.nodes.settings_notice.textContent, '');
     h.change('tailscale_accept_routes_lan', false);
-    assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+    assert.match(h.nodes.settings_notice.textContent, /还没应用/);
     h.change('tailscale_accept_routes', false);
     assert.equal(h.nodes.tailscale_accept_routes_lan.disabled, true);
     // The saved choice is kept while remote routes are off.
@@ -832,7 +831,7 @@ test('the LAN option follows remote routes and is on unless saved off', () => {
     assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '10000000000010', 'b64.']);
     const off = harness(); off.app.init();
     off.reply(off.next(), [{ tailscale_enable: '1', tailscale_accept_routes: '1', tailscale_accept_routes_lan: '0', tailscale_app_connector: '0' }]);
-    off.reply(off.next('tailscale_fettle'), off.status()); off.reply(off.next('tailscale_tsnets'), { interfaces: [] }); off.advance();
+    off.reply(off.next('tailscale_fettle'), off.status()); off.advance();
     assert.equal(off.nodes.tailscale_accept_routes_lan.checked, false);
     assert.equal(off.nodes.settings_notice.textContent, '');
 });
@@ -851,43 +850,17 @@ test('periodic learning is available only with the connector and is the twelfth 
     assert.equal(h.nodes.tailscale_app_connector_periodic.disabled, true);
     const saved = harness(); saved.app.init();
     saved.reply(saved.next(), [{ tailscale_enable: '1', tailscale_app_connector: '1', tailscale_app_connector_periodic: '1' }]);
-    saved.reply(saved.next('tailscale_fettle'), saved.status()); saved.reply(saved.next('tailscale_tsnets'), { interfaces: [] }); saved.advance();
+    saved.reply(saved.next('tailscale_fettle'), saved.status()); saved.advance();
     assert.equal(saved.nodes.tailscale_app_connector_periodic.checked, true);
     assert.equal(saved.nodes.tailscale_app_connector_periodic.disabled, false);
     assert.equal(saved.nodes.settings_notice.textContent, '');
-});
-
-test('while the connector setting awaits migration the later options stay unchanged', () => {
-    const h = harness(); h.app.init();
-    h.reply(h.next(), [{ tailscale_enable: '0', tailscale_accept_routes: '1', tailscale_accept_routes_lan: '0', tailscale_app_connector_periodic: '1' }]);
-    h.reply(h.next('tailscale_fettle'), h.status({ enabled: false, error: 'local_api_unavailable', app_connector: { advertise: null, error: 'local_api_unavailable' } }));
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
-    // A nine-bit submission cannot carry them, so they cannot be edited yet.
-    assert.equal(h.nodes.tailscale_accept_routes_lan.disabled, true);
-    assert.equal(h.nodes.tailscale_app_connector_periodic.disabled, true);
-    assert.equal(h.nodes.app_connector_migration.style.display, '');
-    h.change('tailscale_enable', true); h.click('apply_settings');
-    assert.equal(h.next('tailscale_config').body.params[1], '100010000');
-});
-
-test('a twelve-bit draft restores its twelve settings after a failed task and reads the newer ones', () => {
-    const saved = { id: '64535', method: 'tailscale_config', draft: '111010100101', routes: '', intent: 'apply' };
-    const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
-    h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
-    const persisted = { tailscale_enable: '1', tailscale_accept_routes: '1', tailscale_accept_routes_lan: '1', tailscale_app_connector: '0', tailscale_app_connector_periodic: '1' };
-    h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
-    h.advance(1500); h.finishJob(reach(h, 'tailscale_job'), 'failed');
-    h.reply(reach(h, '/_api/tailscale_'), [persisted]); h.advance();
-    assert.equal(h.nodes.tailscale_accept_routes_lan.checked, false);
-    assert.equal(h.nodes.tailscale_app_connector_periodic.checked, true);
-    h.click('apply_settings'); assert.equal(reach(h, 'tailscale_config').body.params[1], saved.draft + '10');
 });
 
 test('connector edits are draft-only, independent of DNS, and become the tenth snapshot bit', () => {
     const h = harness(); h.boot(); h.change('tailscale_app_connector', true);
     assert.equal(h.nodes.tailscale_accept_dns.checked, false);
     assert.equal(h.requests.length, 0);
-    assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+    assert.match(h.nodes.settings_notice.textContent, /还没应用/);
     h.click('apply_settings');
     const write = h.next('tailscale_config');
     assert.deepEqual(write.body.params, ['web_submit', '11100010011010', 'b64.']);
@@ -895,70 +868,15 @@ test('connector edits are draft-only, independent of DNS, and become the tenth s
     assert.equal(h.nodes.tailscale_app_connector.disabled, true);
 });
 
-test('seven and nine-bit drafts preserve the current connector setting and nine-bit route edits', () => {
-    for (const bits of ['1110001', '111000111']) {
-        const saved = { id: '64533', method: 'tailscale_config', draft: bits, routes: '192.168.60.0/24', intent: 'apply' };
-        const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
-        h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
-        const persisted = { tailscale_enable: '0', tailscale_accept_dns: '1', tailscale_custom_routes_enable: '1',
-            tailscale_custom_routes: '10.20.0.0/16', tailscale_app_connector: '1' };
-        h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
-        assert.equal(h.nodes.tailscale_app_connector.checked, true);
-        assert.deepEqual(h.rows().map(row => row.input.value), [bits.length === 7 ? '10.20.0.0/16' : '192.168.60.0/24']);
-        h.advance(1500); h.finishJob(reach(h, 'tailscale_job'), 'failed');
-        h.reply(reach(h, '/_api/tailscale_'), [persisted]); h.advance();
-        assert.equal(h.nodes.tailscale_app_connector.checked, true);
-        assert.deepEqual(h.rows().map(row => row.input.value), [bits.length === 7 ? '10.20.0.0/16' : '192.168.60.0/24']);
-        h.click('apply_settings'); const write = reach(h, 'tailscale_config');
-        assert.equal(write.body.params[1], '11100011111010');
-    }
-});
-
-test('ten-bit drafts retain an explicit connector change after a failed task and configuration reload', () => {
-    const saved = { id: '64534', method: 'tailscale_config', draft: '1110001001', routes: '', intent: 'apply' };
-    const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
-    h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
-    const persisted = { tailscale_app_connector: '0' };
-    h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
-    assert.equal(h.nodes.tailscale_app_connector.checked, true);
-    h.advance(1500); h.finishJob(reach(h, 'tailscale_job'), 'failed');
-    h.reply(reach(h, '/_api/tailscale_'), [persisted]); h.advance();
-    assert.equal(h.nodes.tailscale_app_connector.checked, true);
-    h.click('apply_settings'); assert.equal(reach(h, 'tailscale_config').body.params[1], saved.draft + '1010');
-});
-
-test('an unmigrated connector key adopts the core value without making the form dirty', () => {
-    for (const advertise of [true, false]) {
-        const h = harness(); h.app.init(); h.reply(h.next(), [{ tailscale_enable: '1' }]);
-        assert.equal(h.nodes.tailscale_app_connector.disabled, true);
-        h.reply(h.next('tailscale_fettle'), h.status({ app_connector: { advertise, tags: ['tag:connector'], assigned_domains: [], learned: {}, error: '' } }));
-        h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
-        assert.equal(h.nodes.tailscale_app_connector.checked, advertise);
+test('the connector setting is the saved one, off when unset, also while the daemon is stopped', () => {
+    for (const [saved, bit] of [['1', '1'], ['0', '0'], [undefined, '0']]) {
+        const h = harness(); h.app.init(); h.reply(h.next(), [{ tailscale_enable: '0', ...(saved ? { tailscale_app_connector: saved } : {}) }]);
+        h.reply(h.next('tailscale_fettle'), h.status({ enabled: false, error: 'local_api_unavailable', app_connector: { advertise: null, error: 'local_api_unavailable' } })); h.advance();
         assert.equal(h.nodes.tailscale_app_connector.disabled, false);
-        assert.equal(h.nodes.settings_notice.textContent, '');
-        assert.equal(h.nodes.app_connector_migration.style.display, 'none');
-        h.click('apply_settings'); assert.equal(h.next('tailscale_config').body.params[1], '100000000' + (advertise ? '1' : '0') + '1010');
+        assert.equal(h.nodes.tailscale_app_connector.checked, bit === '1');
+        assert.equal(h.nodes.app_connector_status.style.display, 'none');
+        h.click('apply_settings'); assert.equal(h.next('tailscale_config').body.params[1], '000000000' + bit + '1010');
     }
-});
-
-test('a missing connector key with an unavailable core stays unresolved and submits nine bits to preserve it', () => {
-    const h = harness(); h.app.init(); h.reply(h.next(), [{ tailscale_enable: '0' }]);
-    h.reply(h.next('tailscale_fettle'), h.status({ enabled: false, error: 'local_api_unavailable',
-        app_connector: { advertise: null, tags: [], assigned_domains: [], learned: {}, error: 'local_api_unavailable' } }));
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
-    assert.equal(h.nodes.tailscale_app_connector.disabled, true);
-    assert.equal(h.nodes.app_connector_migration.style.display, '');
-    h.change('tailscale_enable', true); h.click('apply_settings');
-    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '100000000', 'b64.']);
-});
-
-test('an explicit persisted connector setting is available even while the daemon is stopped', () => {
-    const h = harness(); h.app.init(); h.reply(h.next(), [{ tailscale_enable: '0', tailscale_app_connector: '1' }]);
-    h.reply(h.next('tailscale_fettle'), h.status({ enabled: false, error: 'local_api_unavailable', app_connector: { advertise: null, error: 'local_api_unavailable' } }));
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
-    assert.equal(h.nodes.tailscale_app_connector.disabled, false);
-    assert.equal(h.nodes.tailscale_app_connector.checked, true);
-    h.click('apply_settings'); assert.equal(h.next('tailscale_config').body.params[1], '00000000011010');
 });
 
 test('connector status covers hidden, failed, untagged, unassigned, and learned states as plain text', () => {
@@ -991,6 +909,11 @@ test('connector status lists at most eight unique learned addresses and then sho
         if (count === 8) { assert.ok(h.nodes.app_connector_status.textContent.includes(addresses.join('、'))); }
         else { assert.doesNotMatch(h.nodes.app_connector_status.textContent, /198\.51\.100/); }
     }
+    // The status lists only the first ones and counts them all.
+    const h = harness(); h.boot();
+    h.reply(reach(h, 'tailscale_fettle'), h.status({ app_connector: { advertise: true, tags: ['tag:c'], assigned_domains: ['a.test'],
+        learned: { 'a.test': Array.from({ length: 256 }, (_, index) => '198.51.100.' + index) }, learned_total: 4001, error: '' } }));
+    assert.equal(h.nodes.app_connector_status.textContent, '已分配：a.test；已学习 4001 个地址');
 });
 
 
@@ -1011,7 +934,6 @@ test('core management offers a cleanup action and a retention choice outside the
     // Unknown until the first status arrives, the page must not default to deleting.
     assert.match(html, /id="core_keep_previous" type="checkbox" checked="checked"/);
     assert.match(html, /id="core_keep_notice" class="ts_notice ts_saving"/);
-    assert.match(html, /改动后立即保存，不需要点「应用设置」/);
     const h = harness(); h.boot();
     assert.equal(h.nodes.core_keep_previous.checked, true);
     assert.equal(h.nodes.core_keep_previous.disabled, false);
@@ -1192,10 +1114,10 @@ test('the UDP port shows the saved value or the default and is sent only when ch
 
     const changed = harness(); changed.app.init();
     changed.reply(changed.next(), [{ tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1', tailscale_port: '30000' }], true);
-    changed.reply(changed.next('tailscale_fettle'), changed.status()); changed.reply(changed.next('tailscale_tsnets'), { interfaces: [] }); changed.advance();
+    changed.reply(changed.next('tailscale_fettle'), changed.status()); changed.advance();
     assert.equal(changed.nodes.tailscale_port.value, '30000');
     typePort(changed, '41641');
-    assert.equal(changed.nodes.settings_notice.textContent, '设置尚未应用');
+    assert.equal(changed.nodes.settings_notice.textContent, '有改动还没应用');
     typePort(changed, '30000');
     assert.equal(changed.nodes.settings_notice.textContent, '');
     typePort(changed, ' 41641 ');
@@ -1232,19 +1154,19 @@ test('a rejected port is explained and a failed apply keeps the typed port', () 
     h.finishJob(reach(h, 'tailscale_job'), 'failed', { message: 'UDP 端口 40000 已被其他程序占用，未应用设置；请换一个端口' });
     h.reply(reach(h, '/_api/tailscale_'), [{ tailscale_enable: '1' }]); h.advance();
     assert.equal(h.nodes.tailscale_port.value, '40000');
-    assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+    assert.match(h.nodes.settings_notice.textContent, /还没应用/);
     h.click('apply_settings');
     assert.deepEqual(reach(h, 'tailscale_config').body.params.slice(3), ['40000']);
 });
 
 test('a reloaded unfinished task restores its port draft; a task without one reads the saved port', () => {
     for (const [port, expected] of [['40000', '40000'], [undefined, '30000']]) {
-        const saved = { id: '64536', method: 'tailscale_config', draft: '111000100010', routes: '', intent: 'apply' };
+        const saved = { id: '64536', method: 'tailscale_config', draft: '11100010001010', routes: '', intent: 'apply' };
         if (port) { saved.port = port; }
         const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
         h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
         const persisted = { tailscale_enable: '1', tailscale_port: '30000' };
-        h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
+        h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status());
         h.advance(1500); h.finishJob(reach(h, 'tailscale_job'), 'failed');
         h.reply(reach(h, '/_api/tailscale_'), [persisted]); h.advance();
         assert.equal(h.nodes.tailscale_port.value, expected, String(port));
@@ -1264,7 +1186,7 @@ test('the current core says whether it is 32-bit or 64-bit', () => {
 test('a failed task that left the port out reads the saved port instead of keeping an old edit', () => {
     const h = harness(); h.app.init();
     const first = { tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1', tailscale_port: '30000' };
-    h.reply(h.next(), [first], true); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+    h.reply(h.next(), [first], true); h.reply(h.next('tailscale_fettle'), h.status()); h.advance();
     typePort(h, '40000'); typePort(h, '30000');
     h.change('tailscale_exit_node', true);
     h.click('apply_settings');
@@ -1283,7 +1205,7 @@ test('a failed task that left the port out reads the saved port instead of keepi
 test('an invalid saved port is shown with the hint and blocks Apply until corrected', () => {
     const h = harness(); h.app.init();
     h.reply(h.next(), [{ tailscale_enable: '1', tailscale_ipv4_enable: '1', tailscale_ipv6_enable: '1', tailscale_watchdog_enable: '1', tailscale_port: '80' }], true);
-    h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
+    h.reply(h.next('tailscale_fettle'), h.status()); h.advance();
     assert.equal(h.nodes.tailscale_port.value, '80');
     assert.equal(h.nodes.tailscale_port_hint.textContent, '请填写 1024–65535 之间的整数。');
     h.change('tailscale_exit_node', true);
@@ -1307,14 +1229,14 @@ test('compatibility mode is on unless saved off, the relay is off by default, an
     assert.equal(h.nodes.tailscale_relay_port.value, '22913');
     assert.equal(h.nodes.settings_notice.textContent, '');
     h.change('tailscale_proxy_compat', false); h.change('tailscale_relay_enable', true);
-    assert.match(h.nodes.settings_notice.textContent, /尚未应用/);
+    assert.match(h.nodes.settings_notice.textContent, /还没应用/);
     h.click('apply_settings');
     assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '11100010001001', 'b64.']);
     for (const id of ['tailscale_proxy_compat', 'tailscale_relay_enable', 'tailscale_relay_port']) { assert.equal(h.nodes[id].disabled, true, id); }
 
     const saved = harness(); saved.app.init();
     saved.reply(saved.next(), [{ tailscale_enable: '1', tailscale_proxy_compat: '0', tailscale_relay_enable: '1', tailscale_relay_port: '30001', tailscale_app_connector: '0' }]);
-    saved.reply(saved.next('tailscale_fettle'), saved.status()); saved.reply(saved.next('tailscale_tsnets'), { interfaces: [] }); saved.advance();
+    saved.reply(saved.next('tailscale_fettle'), saved.status()); saved.advance();
     assert.equal(saved.nodes.tailscale_proxy_compat.checked, false);
     assert.equal(saved.nodes.tailscale_relay_enable.checked, true);
     assert.equal(saved.nodes.tailscale_relay_port.value, '30001');
@@ -1324,7 +1246,7 @@ test('compatibility mode is on unless saved off, the relay is off by default, an
 test('the relay port is sent only when it changed, after "-" for an unchanged UDP port', () => {
     const h = harness(); h.boot();
     typeRelayPort(h, '30001');
-    assert.equal(h.nodes.settings_notice.textContent, '设置尚未应用');
+    assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
     typeRelayPort(h, '22913');
     assert.equal(h.nodes.settings_notice.textContent, '');
     typeRelayPort(h, ' 30001 ');
@@ -1382,7 +1304,7 @@ test('a fourteen-bit draft and its relay port are restored after a failed task; 
         const h = harness({ tailscale3_pending: JSON.stringify(saved) }); h.app.init();
         h.finishJob(h.next('tailscale_job'), 'running'); h.next().finish(null, 'applying');
         const persisted = { tailscale_enable: '1', tailscale_app_connector: '0', tailscale_relay_port: '30001' };
-        h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status()); h.reply(h.next('tailscale_tsnets'), { interfaces: [] });
+        h.reply(h.next(), [persisted]); h.reply(h.next('tailscale_fettle'), h.status());
         h.advance(1500); h.finishJob(reach(h, 'tailscale_job'), 'failed');
         h.reply(reach(h, '/_api/tailscale_'), [persisted]); h.advance();
         assert.equal(h.nodes.tailscale_relay_port.value, expected, String(relayPort));
@@ -1395,37 +1317,27 @@ test('a fourteen-bit draft and its relay port are restored after a failed task; 
     }
 });
 
-test('without the connector value the new settings stay locked and are not sent', () => {
-    const h = harness(); h.app.init(); h.reply(h.next(), [{ tailscale_enable: '0', tailscale_relay_port: '80' }]);
-    h.reply(h.next('tailscale_fettle'), h.status({ enabled: false, error: 'local_api_unavailable',
-        app_connector: { advertise: null, tags: [], assigned_domains: [], learned: {}, error: 'local_api_unavailable' } }));
-    h.reply(h.next('tailscale_tsnets'), { interfaces: [] }); h.advance();
-    for (const id of ['tailscale_proxy_compat', 'tailscale_relay_enable', 'tailscale_relay_port']) { assert.equal(h.nodes[id].disabled, true, id); }
-    // A nine-bit submission cannot carry them, so their values do not block it.
-    h.change('tailscale_enable', true); h.click('apply_settings');
-    assert.deepEqual(h.next('tailscale_config').body.params, ['web_submit', '100000000', 'b64.']);
-});
-
-test('the status shows the kernel parameter and whether the compatibility mode and the relay work', () => {
+test('the compatibility mode and the relay say something only when there is something to say', () => {
     const h = harness(); h.boot();
     const show = extra => { h.reply(reach(h, 'tailscale_fettle'), h.status(extra)); h.advance(); };
     for (const [compat, expected] of [
-        [{ enabled: true, supported: true, src_valid_mark: 0 }, '内核参数 src_valid_mark 当前为 0'],
-        [{ enabled: true, supported: false, src_valid_mark: 1 }, '内核参数 src_valid_mark 当前为 1；当前核心不支持兼容模式，需要 1.106 或更新的核心'],
-        [{ enabled: true, supported: true, src_valid_mark: 1 }, '内核参数 src_valid_mark 当前为 1；兼容模式没有生效：参数被改回了 1，重新应用设置后恢复'],
-        [{ enabled: false, supported: true, src_valid_mark: 1 }, '内核参数 src_valid_mark 当前为 1'],
-        [{ enabled: true, supported: true, src_valid_mark: null }, '暂时无法读取内核参数 src_valid_mark'],
-        [{ enabled: true, supported: true, src_valid_mark: '<b>0</b>' }, '暂时无法读取内核参数 src_valid_mark']
+        [{ enabled: true, supported: true, src_valid_mark: 0 }, ''],
+        [{ enabled: true, supported: false, src_valid_mark: 1 }, '当前核心不支持，需要 1.106 或更新的核心。'],
+        [{ enabled: true, supported: true, src_valid_mark: 1 }, '没有生效：内核参数 src_valid_mark 被改回了 1，重新应用设置后恢复。'],
+        [{ enabled: false, supported: true, src_valid_mark: 1 }, ''],
+        [{ enabled: true, supported: true, src_valid_mark: null }, ''],
+        [{ enabled: true, supported: true, src_valid_mark: '<b>1</b>' }, '']
     ]) {
         show({ proxy_compat: compat });
         assert.equal(h.nodes.proxy_compat_state.textContent, expected, JSON.stringify(compat));
+        assert.equal(h.nodes.proxy_compat_state.style.display, expected ? '' : 'none');
     }
     for (const [extra, expected] of [
         [{ relay: { enabled: false, supported: true, port: null, listening: false, sessions: null } }, ''],
-        [{ relay: { enabled: true, supported: false, port: null, listening: false, sessions: null } }, '当前核心不支持对等中继，需要 1.86 或更新的核心'],
+        [{ relay: { enabled: true, supported: false, port: null, listening: false, sessions: null } }, '当前核心不支持对等中继，需要 1.86 或更新的核心。'],
         [{ relay: { enabled: true, supported: true, port: 22913, listening: true, sessions: 2 } }, '正在监听 UDP 端口 22913，当前中继会话 2 个'],
         [{ relay: { enabled: true, supported: true, port: 22913, listening: true, sessions: null } }, '正在监听 UDP 端口 22913'],
-        [{ relay: { enabled: true, supported: true, port: 22913, listening: false, sessions: 0 } }, '中继没有在监听；端口可能被其他程序占用，请查看操作日志或生成诊断摘要'],
+        [{ relay: { enabled: true, supported: true, port: 22913, listening: false, sessions: 0 } }, '中继没有在监听；端口可能被其他程序占用，请查看日志或生成诊断摘要。'],
         [{ relay: { enabled: true, supported: true, port: 22913, listening: null, sessions: null } }, ''],
         [{ enabled: false, relay: { enabled: true, supported: true, port: null, listening: false, sessions: null } }, ''],
         [{ relay: { enabled: true, supported: true, port: '<b>1</b>', listening: true, sessions: 1 } }, '']
@@ -1434,4 +1346,446 @@ test('the status shows the kernel parameter and whether the compatibility mode a
         assert.equal(h.nodes.relay_status.textContent, expected, JSON.stringify(extra));
         assert.equal(h.nodes.relay_status.style.display, expected ? '' : 'none');
     }
+});
+
+test('the state is one sentence: service, connection and memory', () => {
+    const h = harness(); h.boot();
+    const show = extra => { h.reply(reach(h, 'tailscale_fettle'), h.status(extra)); return h.nodes.daemon_state.textContent; };
+    for (const [extra, expected] of [
+        [{ memory_kb: 66560 }, '运行中，已连接 Tailnet，占用内存 65 MB'],
+        [{ memory_kb: 66560, online: false }, '运行中，未连接 Tailnet，占用内存 65 MB'],
+        [{ memory_kb: 66560, online: null }, '运行中，占用内存 65 MB'],
+        [{ memory_kb: null }, '运行中，已连接 Tailnet'],
+        [{ memory_kb: 100 }, '运行中，已连接 Tailnet，占用内存 1 MB'],
+        [{ memory_kb: 51200, backend_state: 'NeedsLogin', online: null }, '运行中，等待登录，占用内存 50 MB'],
+        [{ memory_kb: 51200, backend_state: 'NeedsMachineAuth' }, '运行中，等待设备授权，请在管理控制台批准，占用内存 50 MB'],
+        [{ memory_kb: 51200, backend_state: 'Stopped' }, '运行中，已断开 Tailnet，占用内存 50 MB'],
+        [{ memory_kb: 51200, backend_state: 'Starting' }, '运行中，正在连接 Tailnet，占用内存 50 MB'],
+        [{ memory_kb: 51200, backend_state: 'NoState' }, '运行中，尚未就绪，占用内存 50 MB'],
+        [{ memory_kb: 51200, backend_state: 'toString' }, '状态未知（toString）'],
+        [{ memory_kb: 51200, backend_state: 'Unavailable', error: 'local_api_unavailable' }, '暂时无法读取'],
+        [{ memory_kb: null, enabled: false, backend_state: 'Unavailable', error: 'local_api_unavailable' }, '未启用']
+    ]) { assert.equal(show(extra), expected); }
+    // The sign-in button stands beside it.
+    show({ backend_state: 'NeedsLogin', online: false, auth_url: 'https://login.tailscale.com/a/abc' });
+    assert.equal(h.nodes.auth_link.style.display, '');
+    assert.match(html, /id="daemon_state">[^<]*<\/span><a id="auth_link"/);
+});
+
+test('addresses share a line, traffic counts in readable units, and the LAN stands at its checkbox', () => {
+    const h = harness(); h.boot();
+    const show = extra => { h.reply(reach(h, 'tailscale_fettle'), h.status(extra)); };
+    show({ ips: ['100.64.0.5', 'fd7a:115c:a1e0::5', null], lan: '192.168.50.0/24', traffic: { rx: 43195698, tx: 3914488 } });
+    assert.deepEqual(h.nodes.own_addresses.children.map(part => part.textContent), ['100.64.0.5', 'fd7a:115c:a1e0::5']);
+    assert.equal(h.nodes.traffic_rx.textContent, '41.19 MB');
+    assert.equal(h.nodes.traffic_tx.textContent, '3.73 MB');
+    assert.equal(h.nodes.lan_cidr.textContent, '192.168.50.0/24');
+    assert.match(html, /<input id="tailscale_advertise_routes" type="checkbox" disabled="disabled" \/> <span id="lan_cidr">/);
+    for (const [value, expected] of [[0, '0 B'], [1023, '1023 B'], [1024, '1.00 KB'], [1536, '1.50 KB'], [1048575, '1.00 MB'], [1048576, '1.00 MB'],
+        [5 * 2 ** 30, '5.00 GB'], [1.5 * 2 ** 40, '1.50 TB'], [2048 * 2 ** 40, '2048.00 TB'], [null, '—'], [-1, '—'], ['7', '—'], [undefined, '—']]) {
+        show({ traffic: { rx: value, tx: 0 } });
+        assert.equal(h.nodes.traffic_rx.textContent, expected, String(value));
+    }
+    show({ ips: undefined, lan: '', traffic: null });
+    assert.equal(h.nodes.own_addresses.textContent, '—');
+    assert.equal(h.nodes.traffic_tx.textContent, '—');
+    assert.equal(h.nodes.lan_cidr.textContent, '本机局域网');
+});
+
+const shownPanes = h => ['share', 'conn', 'core', 'log', 'watch'].filter(name => h.nodes['pane_' + name].style.display !== 'none');
+
+test('five tabs show one pane each; Apply stays with the settings and with unsaved edits', () => {
+    const h = harness(); h.boot();
+    assert.deepEqual(shownPanes(h), ['share']);
+    for (const [name, apply] of [['conn', true], ['core', false], ['log', false], ['watch', false], ['share', true]]) {
+        h.click('tab_' + name);
+        assert.deepEqual(shownPanes(h), [name]);
+        assert.equal(h.nodes['tab_' + name].attrs['aria-selected'], 'true');
+        assert.equal(['share', 'conn', 'core', 'log', 'watch'].filter(other => h.nodes['tab_' + other].attrs['aria-selected'] === 'true').length, 1);
+        assert.equal(h.nodes.apply_bar.style.display === '', apply, name);
+    }
+    // An edit follows to every tab until it is applied or taken back.
+    h.click('tab_core'); h.change('tailscale_enable', false);
+    assert.equal(h.nodes.apply_bar.style.display, '');
+    assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
+    h.change('tailscale_enable', true);
+    assert.equal(h.nodes.apply_bar.style.display, 'none');
+});
+
+test('a refused or invalid setting brings its own tab forward', () => {
+    const h = harness(); h.boot(); h.click('tab_core');
+    h.nodes.tailscale_port.value = '80'; h.nodes.tailscale_port.events.input(); h.advance();
+    h.click('apply_settings');
+    assert.deepEqual(shownPanes(h), ['conn']);
+    assert.equal(h.nodes.tailscale_port_hint.textContent, '请填写 1024–65535 之间的整数。');
+    assert.equal(h.history.filter(r => r.body && r.body.method === 'tailscale_config').length, 0);
+    // Both ports are checked, so both are marked at once.
+    h.nodes.tailscale_relay_port.value = 'x'; h.nodes.tailscale_relay_port.events.input(); h.advance();
+    h.click('tab_share'); h.click('apply_settings');
+    assert.equal(h.nodes.tailscale_port.attrs['aria-invalid'], 'true');
+    assert.equal(h.nodes.tailscale_relay_port.attrs['aria-invalid'], 'true');
+    for (const [reply, pane] of [[{ accepted: false, error: 'invalid_custom_routes', detail: '1 x：不是有效的 CIDR' }, 'share'],
+        [{ accepted: false, error: 'relay_port_conflict' }, 'conn'], [{ accepted: false, error: 'busy' }, 'core']]) {
+        const other = harness(); other.boot(); other.change('tailscale_custom_routes_enable', true); other.click('tab_core'); other.click('apply_settings');
+        other.reply(other.next('tailscale_config'), reply); other.advance();
+        assert.deepEqual(shownPanes(other), [pane], reply.error);
+    }
+});
+
+test('the task line names the task, its state and why it failed, and opens the log', () => {
+    const h = harness(); h.boot();
+    assert.match(html, /<div id="task_line" style="display:none;"/);
+    assert.match(html, /<input id="show_log" class="ks_btn" type="button" value="查看日志" \/>/);
+    h.click('core_check'); h.accept(h.next('tailscale_core'));
+    assert.equal(h.nodes.task_line.style.display, '');
+    assert.equal(h.nodes.job_title.textContent, '检查核心更新');
+    // Before its first step a task has nothing to add to its state.
+    h.finishJob(h.next('tailscale_job'), 'running', { phase: 'accepted', message: '已接收操作请求' });
+    assert.deepEqual([h.nodes.job_state.textContent, h.nodes.job_message.textContent], ['正在处理…', '']);
+    h.finishJob(reach(h, 'tailscale_job'), 'running', { phase: 'checking', message: '正在检查核心更新' });
+    assert.equal(h.nodes.job_message.textContent, '正在检查核心更新');
+    h.finishJob(reach(h, 'tailscale_job'), 'failed', { message: '从 GitHub 和镜像下载均失败' });
+    assert.deepEqual([h.nodes.job_state.textContent, h.nodes.job_message.textContent], ['操作失败', '从 GitHub 和镜像下载均失败']);
+    assert.deepEqual(shownPanes(h), ['share']);
+    h.click('show_log');
+    assert.deepEqual(shownPanes(h), ['log']);
+    assert.deepEqual([h.nodes.log_title.textContent, h.nodes.log_state.textContent], ['检查核心更新', '操作失败']);
+    h.click('run_diagnostics'); h.accept(reach(h, 'tailscale_diagnostics'));
+    h.finishJob(reach(h, 'tailscale_job'), 'success', { message: '诊断摘要已生成，请查看下方日志' });
+    assert.deepEqual([h.nodes.log_title.textContent, h.nodes.log_state.textContent, h.nodes.job_message.textContent], ['生成诊断摘要', '操作完成', '']);
+});
+
+// The live view.
+const device = (id, extra = {}) => ({ id, name: id.toLowerCase(), path: 'direct', rx: 0, tx: 0, ...extra });
+function watchReply(h, peers, at, extra = {}) {
+    const request = reach(h, 'tailscale_peers');
+    h.reply(request, { schema: 1, at, backend_state: 'Running', more: 0, peers, ...extra }, true);
+    return request;
+}
+const deviceTexts = h => h.nodes.peers_body.children.map(row => row.children.map(cell => cell.textContent));
+const watchCalls = h => h.history.filter(r => r.body && r.body.method === 'tailscale_peers').length;
+
+test('the live view asks every three seconds only while it is on screen', () => {
+    const h = harness(); h.boot(); h.advance(60000);
+    while (h.requests.length) { h.reply(h.next('tailscale_fettle'), h.status()); h.advance(5000); if (h.now() > 1790000120000) { break; } }
+    assert.equal(watchCalls(h), 0);
+    h.click('tab_watch');
+    let at = 1000000;
+    const times = [];
+    for (let i = 0; i < 5; i++) {
+        const request = reach(h, 'tailscale_peers');
+        times.push(h.now());
+        h.reply(request, { schema: 1, at: at += 3000, backend_state: 'Running', more: 0, peers: [device('nA', { path: 'idle' })] });
+    }
+    // Neither slower nor faster, seen in steps of 500 ms: every read starts a
+    // process on the router.
+    for (let i = 1; i < 5; i++) { assert.ok(times[i] - times[i - 1] >= 2500 && times[i] - times[i - 1] <= 3500, String(times)); }
+    // Another tab: no request, however long it stays there.
+    const quiet = stay => { const before = watchCalls(h); for (let i = 0; i < 12; i++) { h.advance(5000); while (h.requests.length) { h.reply(h.next('tailscale_fettle'), h.status()); h.advance(); } } stay(before); };
+    h.click('tab_core'); quiet(before => assert.equal(watchCalls(h), before));
+    h.click('tab_watch'); watchReply(h, [device('nA')], at += 60000);
+    // The browser put the page in the background, then brought it back.
+    h.page.hidden = true; h.page.events.visibilitychange(); quiet(before => assert.equal(watchCalls(h), before));
+    h.page.hidden = false; h.page.events.visibilitychange(); watchReply(h, [device('nA')], at += 60000);
+    // The page is left: nothing is asked until it comes back.
+    h.app.stop(); assert.equal(h.timers.size, 0);
+    h.app.resume(); watchReply(h, [device('nA')], at += 60000);
+    // The service is switched off.
+    h.reply(reach(h, 'tailscale_fettle'), h.status({ enabled: false, backend_state: 'Unavailable' }));
+    if (h.requests.length && h.requests[0].body.method === 'tailscale_peers') { h.next().finish('error'); }
+    assert.equal(h.nodes.peers_notice.textContent, '启用 Tailscale 后才能观测。');
+    assert.equal(h.nodes.peers_body.children.length, 0);
+    const before = watchCalls(h);
+    for (let i = 0; i < 6; i++) { h.advance(5000); while (h.requests.length) { h.reply(h.next('tailscale_fettle'), h.status({ enabled: false, backend_state: 'Unavailable' })); h.advance(); } }
+    assert.equal(watchCalls(h), before);
+    assert.equal(h.maxSimultaneous(), 1);
+});
+
+test('rates come from two reads; a restarted counter or a changed clock never gives nonsense', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    const MB = 1048576;
+    watchReply(h, [device('nA', { rx: 10 * MB, tx: 0 })], 1000000);
+    assert.deepEqual(deviceTexts(h), [['na', '直连', '—', '—']]);
+    watchReply(h, [device('nA', { rx: 16 * MB, tx: 1536 })], 1003000);
+    assert.deepEqual(deviceTexts(h), [['na', '直连', '2.00 MB/s', '512 B/s']]);
+    // The core restarted: its counters began at zero again.
+    watchReply(h, [device('nA', { rx: 3 * MB, tx: 0 })], 1006000);
+    assert.deepEqual(deviceTexts(h), [['na', '直连', '1.00 MB/s', '0 B/s']]);
+    // The router set its clock back, then ten years ahead.
+    watchReply(h, [device('nA', { rx: 4 * MB, tx: 0 })], 5000);
+    assert.deepEqual(deviceTexts(h)[0].slice(2), ['—', '—']);
+    watchReply(h, [device('nA', { rx: 5 * MB, tx: 0 })], 315360000000);
+    assert.deepEqual(deviceTexts(h)[0].slice(2), ['—', '—']);
+    watchReply(h, [device('nA', { rx: 5 * MB, tx: 3072 })], 315360003000);
+    assert.deepEqual(deviceTexts(h)[0].slice(2), ['0 B/s', '1.00 KB/s']);
+});
+
+test('every path has a name, offline devices are dimmed, and names are text', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    const xss = '<img src=x>';
+    watchReply(h, [device('n1'), device('n2', { path: 'relay' }), device('n3', { path: 'derp', region: 'hkg' }), device('n4', { path: 'derp', region: 'myderp' }),
+        device('n5', { path: 'idle' }), device('n6', { path: xss, name: xss }), device('n7', { path: 'derp', region: 'toString' }), device('n8', { path: 'offline' }), device('n1'), { id: '../x' }, null],
+        1000000, { more: 12 });
+    assert.deepEqual(deviceTexts(h).map(row => row.slice(0, 2)), [['n1', '直连'], ['n2', '对等中继'], ['n3', 'DERP 香港'], ['n4', 'DERP myderp'], ['n5', '空闲'], [xss, '未知'], ['n7', 'DERP toString'], ['n8', '离线']]);
+    assert.equal(h.nodes.peers_body.children[7].className, 'ts_off');
+    assert.equal(h.nodes.peers_body.children[7].attrs.tabindex, undefined);
+    assert.equal(h.nodes.peers_body.children[4].attrs.tabindex, '0');
+    assert.match(h.nodes.peers_notice.textContent, /^点一台设备看它的曲线和延迟。每 3 秒刷新一次，离开这个标签页就停。另有 12 台没有列出。$/);
+    watchReply(h, [], 1003000); assert.equal(h.nodes.peers_notice.textContent, 'Tailnet 里没有其他设备。');
+    watchReply(h, [], 1006000, { backend_state: 'NeedsLogin' }); assert.equal(h.nodes.peers_notice.textContent, '还没连上 Tailnet。');
+    h.reply(reach(h, 'tailscale_peers'), { schema: 1, error: 'local_api_unavailable' }, true);
+    assert.equal(h.nodes.peers_notice.textContent, '暂时无法读取设备，正在重试…');
+    watchReply(h, [device('n1')], 1012000); assert.match(h.nodes.peers_notice.textContent, /^点一台设备/);
+});
+
+test('opening the live view picks a device already talking, never an idle one', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    const first = watchReply(h, [device('nIdle', { path: 'idle' }), device('nBusy', { path: 'derp', region: 'tok' }), device('nOther')], 1000000);
+    assert.deepEqual(first.body.params, []);
+    assert.equal(h.nodes.peer_detail.style.display, '');
+    assert.equal(h.nodes.peer_name.textContent, 'nbusy');
+    assert.equal(h.nodes.peers_body.children[1].attrs['aria-selected'], 'true');
+    // The choice is asked for at once, and is the only device pinged.
+    assert.deepEqual(h.next('tailscale_peers').body.params, ['nBusy']);
+    const idle = harness(); idle.boot(); idle.click('tab_watch');
+    watchReply(idle, [device('nIdle', { path: 'idle' }), device('nOff', { path: 'offline' })], 1000000);
+    assert.equal(idle.nodes.peer_detail.style.display, 'none');
+    // One that starts talking later is left to the user.
+    assert.deepEqual(watchReply(idle, [device('nIdle'), device('nOff', { path: 'offline' })], 1003000).body.params, []);
+    assert.equal(idle.nodes.peer_detail.style.display, 'none');
+    idle.nodes.peers_body.children[1].onclick();
+    assert.equal(idle.nodes.peer_detail.style.display, 'none');
+    idle.nodes.peers_body.children[0].onkeydown({ which: 13, preventDefault() {} });
+    assert.equal(idle.nodes.peer_name.textContent, 'nidle');
+    assert.deepEqual(reach(idle, 'tailscale_peers').body.params, ['nIdle']);
+});
+
+test('the first round trip opens the connection and counts for nothing; later ones make average and loss', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    const stats = () => [h.nodes.peer_latency.textContent, h.nodes.peer_average.textContent, h.nodes.peer_loss.textContent];
+    let at = 1000000;
+    watchReply(h, [device('nA'), device('nB', { path: 'idle' })], at);
+    assert.deepEqual(stats(), ['—', '—', '—']);
+    const ping = (id, ms) => watchReply(h, [device('nA'), device('nB', { path: 'idle' })], at += 3000, { ping: { id, ms } });
+    ping('nA', 812.4); assert.deepEqual(stats(), ['812.4 ms', '—', '—']);
+    ping('nA', 10); assert.deepEqual(stats(), ['10.0 ms', '10.0 ms', '0 / 1']);
+    ping('nA', null); assert.deepEqual(stats(), ['没有回应', '10.0 ms', '1 / 2']);
+    ping('nA', 20); assert.deepEqual(stats(), ['20.0 ms', '15.0 ms', '1 / 3']);
+    // Another device starts from nothing, and a reply for the former one is ignored.
+    const late = reach(h, 'tailscale_peers');
+    h.nodes.peers_body.children[1].onclick();
+    h.reply(late, { schema: 1, at: at += 3000, backend_state: 'Running', more: 0, peers: [device('nA'), device('nB')], ping: { id: 'nA', ms: 5 } });
+    assert.deepEqual(stats(), ['—', '—', '—']);
+    assert.deepEqual(h.next('tailscale_peers').body.params, ['nB']);
+});
+
+test('the curve spans the last sixty seconds and a pointer reads its samples', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    const MB = 1048576, paths = () => h.nodes.peer_chart.children.filter(el => el.tag === 'path').map(el => el.attrs);
+    const labels = () => h.nodes.peer_chart.children.filter(el => el.tag === 'text').map(el => el.textContent);
+    let at = 1000000, rx = 0;
+    watchReply(h, [device('nA')], at);
+    assert.equal(paths().length, 0);
+    assert.deepEqual(labels(), ['0', '512 B/s', '1 KB/s', '60 秒前', '30 秒前', '现在']);
+    for (let i = 0; i < 30; i++) { rx += 4.5 * MB; watchReply(h, [device('nA', { rx, tx: rx / 2 })], at += 3000, { ping: { id: 'nA', ms: 9 } }); }
+    assert.deepEqual(labels(), ['0', '1 MB/s', '2 MB/s', '60 秒前', '30 秒前', '现在']);
+    const [down, up] = paths();
+    assert.deepEqual([down.stroke, up.stroke], ['#338ced', '#e76624']);
+    const points = down.d.slice(1).split('L').map(point => point.split(' ').map(Number));
+    assert.equal(points.length, 21);
+    assert.deepEqual([points[0][0], points[20][0]], [74, 728]);
+    // 1.5 of 2 MB/s on a drawing from 126 up to 10.
+    assert.ok(points.every(([, y]) => Math.abs(y - 39) < 0.11), down.d);
+    const tip = () => h.nodes.peer_tip.children.map(line => line.textContent);
+    h.nodes.peer_chart.events.mousemove({ clientX: 402 });
+    assert.equal(h.nodes.peer_tip.style.display, 'block');
+    assert.deepEqual(tip(), ['30 秒前', '接收 1.50 MB/s', '发送 768.00 KB/s']);
+    // The curve moves on below a pointer at rest.
+    watchReply(h, [device('nA', { rx, tx: rx / 2 })], at += 3000, { ping: { id: 'nA', ms: 9 } });
+    assert.deepEqual(tip()[0], '30 秒前');
+    assert.equal(h.nodes.peer_chart.children.filter(el => el.tag === 'line').length, 4);
+    h.nodes.peer_chart.events.mouseleave();
+    assert.equal(h.nodes.peer_tip.style.display, 'none');
+    assert.equal(h.nodes.peer_chart.children.filter(el => el.tag === 'line').length, 3);
+    // A single sample is a dot, not nothing.
+    const one = harness(); one.boot(); one.click('tab_watch');
+    watchReply(one, [device('nA')], 1000000); watchReply(one, [device('nA', { rx: 3000 })], 1003000);
+    const dot = one.nodes.peer_chart.children.find(el => el.tag === 'path').attrs.d;
+    assert.match(dot, /^M728\.0 [\d.]+L728\.0 [\d.]+$/);
+});
+
+test('rows stay in place between reads, so a click never lands on a replaced one', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    watchReply(h, [device('nA'), device('nB')], 1000000);
+    const rows = h.nodes.peers_body.children.slice();
+    watchReply(h, [device('nA', { rx: 9, name: 'renamed' }), device('nB')], 1003000);
+    assert.ok(h.nodes.peers_body.children.every((row, index) => row === rows[index]));
+    assert.equal(deviceTexts(h)[0][0], 'renamed');
+    watchReply(h, [device('nB'), device('nC')], 1006000);
+    assert.deepEqual(deviceTexts(h).map(row => row[0]), ['nb', 'nc']);
+    // The device followed is gone: its details go with it.
+    assert.equal(h.nodes.peer_detail.style.display, 'none');
+    // The firmware's jQuery keeps what is bound through it for as long as the
+    // page is open, also for rows long replaced: rows carry their own handlers.
+    for (const row of h.nodes.peers_body.children) {
+        assert.deepEqual(Object.keys(row.events), []);
+        assert.equal(typeof row.onclick, 'function');
+    }
+});
+
+test('coming back to the live view leaves a device that went offline for one that talks', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    watchReply(h, [device('nA'), device('nB', { path: 'idle' })], 1000000);
+    assert.equal(h.nodes.peer_name.textContent, 'na');
+    h.click('tab_core'); h.requests.splice(0).forEach(request => request.finish('abort'));
+    h.click('tab_watch');
+    watchReply(h, [device('nA', { path: 'offline' }), device('nB')], 1060000);
+    assert.equal(h.nodes.peer_name.textContent, 'nb');
+    // One that is only idle stays: the user may have chosen it.
+    h.click('tab_core'); h.requests.splice(0).forEach(request => request.finish('abort'));
+    h.click('tab_watch');
+    watchReply(h, [device('nA'), device('nB', { path: 'idle' })], 1120000);
+    assert.equal(h.nodes.peer_name.textContent, 'nb');
+});
+
+test('the live view waits until the state of the service is known', () => {
+    const h = harness(); h.app.init();
+    h.reply(h.next(), [{ tailscale_enable: '0' }], true);
+    const status = h.next('tailscale_fettle');
+    h.click('tab_watch');
+    status.finish('timeout');
+    for (let i = 0; i < 6; i++) { h.advance(5000); if (h.requests.length) { h.next('tailscale_fettle').finish('timeout'); } }
+    assert.equal(watchCalls(h), 0);
+    h.advance(20000);
+    h.reply(h.next('tailscale_fettle'), h.status()); h.advance();
+    watchReply(h, [device('nA')], 1000000);
+});
+
+test('an answer asked for under an earlier choice of the same device does not count', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    const both = [device('nA'), device('nB')];
+    watchReply(h, both, 1000000);
+    const early = reach(h, 'tailscale_peers');
+    assert.deepEqual(early.body.params, ['nA']);
+    h.nodes.peers_body.children[1].onclick(); h.nodes.peers_body.children[0].onclick();
+    h.reply(early, { schema: 1, at: 1003000, backend_state: 'Running', more: 0, peers: both, ping: { id: 'nA', ms: 700 } });
+    assert.equal(h.nodes.peer_latency.textContent, '—');
+    // The new choice's own first round trip is the one that opens the path.
+    watchReply(h, both, 1006000, { ping: { id: 'nA', ms: 900 } });
+    assert.deepEqual([h.nodes.peer_latency.textContent, h.nodes.peer_loss.textContent], ['900.0 ms', '—']);
+    // No answer at all about the ping is no loss either.
+    watchReply(h, both, 1009000);
+    assert.deepEqual([h.nodes.peer_latency.textContent, h.nodes.peer_loss.textContent], ['—', '—']);
+});
+
+test('a refused route shows its field even when own routes are switched off', () => {
+    const h = harness(); h.boot(); h.change('tailscale_custom_routes_enable', true);
+    h.click('custom_routes_add'); h.editRoute(0, 'bad');
+    h.change('tailscale_custom_routes_enable', false);
+    assert.equal(h.nodes.custom_routes_editor.style.display, 'none');
+    h.click('apply_settings');
+    h.reply(h.next('tailscale_config'), { accepted: false, error: 'invalid_custom_routes', detail: '1 bad：不是有效的 CIDR' }); h.advance();
+    assert.equal(h.nodes.custom_routes_editor.style.display, '');
+    assert.equal(h.rows()[0].input.attrs['aria-invalid'], 'true');
+    // It stays while the value is being corrected, also once it is valid.
+    for (const value of ['ba', 'b', '', '1', '10.0.0.0/8']) {
+        h.editRoute(0, value);
+        assert.equal(h.nodes.custom_routes_editor.style.display, '', value);
+    }
+    // Switching own routes off by hand puts it away, whatever was refused.
+    h.change('tailscale_custom_routes_enable', true);
+    assert.equal(h.nodes.custom_routes_editor.style.display, '');
+    h.change('tailscale_custom_routes_enable', false);
+    assert.equal(h.nodes.custom_routes_editor.style.display, 'none');
+    h.click('apply_settings');
+    h.reply(reach(h, 'tailscale_config'), { accepted: false, error: 'invalid_custom_routes', detail: '1 10.0.0.0/8：不是有效的 CIDR' }); h.advance();
+    assert.equal(h.nodes.custom_routes_editor.style.display, '');
+    // A submission that got through puts it away again.
+    h.click('apply_settings'); h.accept(reach(h, 'tailscale_config'));
+    h.finishJob(reach(h, 'tailscale_job'), 'success');
+    h.reply(reach(h, '/_api/tailscale_'), [{ tailscale_enable: '1', tailscale_custom_routes_enable: '0', tailscale_custom_routes: '10.0.0.0/8' }]); h.advance();
+    assert.equal(h.nodes.custom_routes_editor.style.display, 'none');
+    assert.equal(h.rows()[0].input.value, '10.0.0.0/8');
+});
+
+test('a setting the router could not read is not shown as a service that is off', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    watchReply(h, [device('nA')], 1000000);
+    h.reply(reach(h, 'tailscale_fettle'), h.status({ enabled: null, error: 'invalid_configuration', memory_kb: 66560 })); h.advance();
+    assert.equal(h.nodes.daemon_state.textContent, '运行中，已连接 Tailnet，占用内存 65 MB');
+    assert.match(h.nodes.connection_notice.textContent, /已保存的设置无效/);
+    assert.equal(h.nodes.peer_name.textContent, 'na');
+    // Without a clear "on" nothing is asked, also when the field is missing.
+    const other = harness(); other.app.init();
+    other.reply(other.next(), [{ tailscale_enable: '1' }], true);
+    const { enabled, ...rest } = other.status();
+    other.reply(other.next('tailscale_fettle'), rest); other.advance(); other.click('tab_watch');
+    for (let i = 0; i < 4; i++) { other.advance(5000); while (other.requests.length) { other.reply(other.next('tailscale_fettle'), rest); other.advance(); } }
+    assert.equal(watchCalls(other), 0);
+});
+
+test('an answer asked for before the live view was left says nothing about this visit', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    watchReply(h, [device('nA'), device('nB', { path: 'idle' })], 1000000);
+    const early = reach(h, 'tailscale_peers');
+    h.click('tab_core'); h.click('tab_watch');
+    h.reply(early, { schema: 1, at: 1003000, backend_state: 'Running', more: 0, peers: [device('nA'), device('nB', { path: 'idle' })] });
+    // The first read of this visit picks the device, and comes at once.
+    const asked = h.now();
+    const request = reach(h, 'tailscale_peers');
+    assert.ok(h.now() - asked <= 500);
+    h.reply(request, { schema: 1, at: 1004000, backend_state: 'Running', more: 0, peers: [device('nA', { path: 'offline' }), device('nB')] });
+    assert.equal(h.nodes.peer_name.textContent, 'nb');
+});
+
+test('rates and latency disappear when the devices cannot be read any more', () => {
+    const h = harness(); h.boot(); h.click('tab_watch');
+    watchReply(h, [device('nA')], 1000000, { ping: { id: 'nA', ms: 25 } });
+    watchReply(h, [device('nA', { rx: 3 * 1048576 })], 1003000, { ping: { id: 'nA', ms: 25 } });
+    const figures = () => [deviceTexts(h)[0][2], h.nodes.peer_latency.textContent, h.nodes.peer_chart.children.filter(el => el.tag === 'path').length];
+    assert.deepEqual(figures(), ['1.00 MB/s', '25.0 ms', 2]);
+    const failed = () => { h.reply(reach(h, 'tailscale_peers'), { schema: 1, error: 'local_api_unavailable' }); h.advance(); };
+    // One read that fails is no reason to take them away.
+    failed(); assert.deepEqual(figures(), ['1.00 MB/s', '25.0 ms', 2]);
+    for (let i = 0; i < 12; i++) { failed(); }
+    assert.deepEqual(figures(), ['—', '—', 0]);
+    assert.equal(h.nodes.peers_notice.textContent, '暂时无法读取设备，正在重试…');
+    assert.deepEqual(deviceTexts(h)[0].slice(0, 2), ['na', '直连']);
+});
+
+test('a login link that could not be confirmed does not come back by itself', () => {
+    const h = harness(); h.boot();
+    h.reply(reach(h, 'tailscale_fettle'), h.status({ backend_state: 'NeedsLogin', online: false, auth_url: 'https://login.tailscale.com/a/old' }));
+    assert.equal(h.nodes.auth_link.style.display, '');
+    reach(h, 'tailscale_fettle').finish('timeout');
+    assert.equal(h.nodes.auth_link.style.display, 'none');
+    h.click('apply_settings');
+    assert.equal(h.nodes.auth_link.style.display, 'none');
+    assert.equal(h.nodes.auth_link.attrs.href, undefined);
+});
+
+test('an operation the page never sent is not sent long after it was left', () => {
+    // It waited for a read to end when the browser put the page aside.
+    for (const [away, sent] of [[20000, true], [3600000, false]]) {
+        const h = harness(); h.boot(); h.advance(5000);
+        h.next('tailscale_fettle');
+        h.change('tailscale_accept_dns', true);
+        h.click('apply_settings');
+        h.app.stop(); h.advance(away); h.app.resume();
+        const request = h.next();
+        assert.equal(request.body.method, sent ? 'tailscale_config' : 'tailscale_fettle');
+        if (sent) { continue; }
+        h.reply(request, h.status()); h.advance();
+        assert.deepEqual([h.nodes.job_state.textContent, h.nodes.job_message.textContent], ['操作没有提交', '离开页面时还没有发出。需要的话，请重新操作。']);
+        // The edit is still there to be applied.
+        assert.equal(h.nodes.tailscale_accept_dns.checked, true);
+        assert.equal(h.nodes.settings_notice.textContent, '有改动还没应用');
+        assert.equal(h.nodes.apply_settings.disabled, false);
+    }
+});
+
+test('a core switch that was undone says why', () => {
+    const h = harness(); h.boot(); h.click('core_update'); h.accept(h.next('tailscale_core'));
+    h.finishJob(h.next('tailscale_job'), 'rolled_back', { message: '核心自检失败：设备身份发生变化' });
+    assert.deepEqual([h.nodes.job_state.textContent, h.nodes.job_message.textContent], ['核心切换未完成，已恢复上一核心', '核心自检失败：设备身份发生变化']);
 });

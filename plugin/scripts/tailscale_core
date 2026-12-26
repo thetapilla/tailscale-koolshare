@@ -40,17 +40,17 @@ if [ "$saved" = 0 ]; then
     ts_job_write failed configuration '无法保存旧核心保留设置，未执行更新；请检查存储空间后重试'
     exit 1
 fi
-if ! ts_core_recover; then
-    ts_job_write failed recovery_required '上次核心操作未能恢复，请保留操作日志并生成诊断摘要'
-    exit 1
-fi
 # The choice in force when an update starts is the one its page confirmed.
 # Another page may save a new choice meanwhile; it applies to the next update.
 if [ "$ACTION" = update ] && [ -z "$KEEP" ]; then
     KEEP=$(ts_read_bool tailscale_core_keep_previous 1) || KEEP=1
 fi
+if ! ts_core_recover; then
+    ts_job_write failed recovery_required "${TS_REASON:-上次核心操作未能恢复，请保留日志并生成诊断摘要}"
+    exit 1
+fi
 TS_CORE_KEEP=$KEEP
 case $ACTION in check) ts_core_check;; update) ts_core_update;; rollback) ts_core_rollback;; cleanup) ts_core_cleanup;; esac
 result=$?
-case $result in 0) ts_job_write success complete '核心操作完成';; 2) :;; *) ts_job_write failed failed '核心操作未完成，请查看操作日志和当前核心版本';; esac
+case $result in 0) ts_job_write success complete '核心操作完成';; 2) :;; *) ts_job_write failed failed "${TS_REASON:-核心操作未完成，请查看日志和当前核心版本}";; esac
 exit "$result"

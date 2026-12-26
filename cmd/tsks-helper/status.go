@@ -50,7 +50,8 @@ type relayStatus struct {
 
 // readRelayStatus reads the relay server's state when the preferences give it
 // a port. The server reports no port while it is not running, for example when
-// it could not bind its IPv4 socket. Older cores, such as 1.86, lack the
+// it could not bind its IPv4 socket. One on another port does not listen where
+// the firewall lets it be reached. Older cores, such as 1.86, lack the
 // endpoint: listening and sessions stay unknown there.
 func readRelayStatus(c *http.Client, port *int) relayStatus {
 	var out relayStatus
@@ -68,7 +69,7 @@ func readRelayStatus(c *http.Client, port *int) relayStatus {
 		Sessions []json.RawMessage
 	}
 	if localJSON(c, "debug-peer-relay-sessions", &s) == nil {
-		listening, sessions := s.UDPPort != nil, len(s.Sessions)
+		listening, sessions := s.UDPPort != nil && *s.UDPPort == *port, len(s.Sessions)
 		out.Listening, out.Sessions = &listening, &sessions
 	}
 	return out
@@ -82,6 +83,11 @@ func localClientTimeout(socket string, timeout time.Duration) *http.Client {
 	}}}
 }
 func localJSON(c *http.Client, path string, v any) error {
+	return localJSONLimit(c, path, v, 2*1024*1024)
+}
+
+// localJSONLimit decodes a LocalAPI answer of at most limit bytes.
+func localJSONLimit(c *http.Client, path string, v any, limit int64) error {
 	r, e := c.Get("http://local-tailscaled.sock/localapi/v0/" + path)
 	if e != nil {
 		return e
@@ -90,7 +96,7 @@ func localJSON(c *http.Client, path string, v any) error {
 	if r.StatusCode != 200 {
 		return errors.New("LocalAPI request failed")
 	}
-	return json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(v)
+	return json.NewDecoder(io.LimitReader(r.Body, limit)).Decode(v)
 }
 
 var authPattern = regexp.MustCompile(`https://login\.tailscale\.com/a/[^\s"<>]+`)
@@ -108,7 +114,12 @@ func releaseVersion(version string) string {
 	return version
 }
 
-var keyPattern = regexp.MustCompile(`(?i)(tskey-[a-z0-9_-]+|(?:privkey|nodekey|machinekey):[a-f0-9]{32,}|(?:authkey|access_token|id_token|token|password)=[^\s&"<>]+)`)
+// Credentials as they appear in logs: keys by their prefix, a bearer token of
+// an HTTP header, a JSON member, also inside a quoted string, and a parameter.
+var keyPattern = regexp.MustCompile(`(?i)(tskey-[a-z0-9_-]+|(?:privkey|nodekey|machinekey):[a-f0-9]{32,}` +
+	`|bearer\s+[a-z0-9._~+/=-]{16,}` +
+	`|\\?"(?:authkey|access_token|refresh_token|id_token|client_secret|token|password)\\?"\s*:\s*\\?"[^"\\]+` +
+	`|(?:authkey|access_token|id_token|token|password)=[^\s&"<>]+)`)
 
 func redact(s string) string {
 	return keyPattern.ReplaceAllString(authPattern.ReplaceAllString(s, "[authorization link redacted]"), "[credential redacted]")
@@ -187,6 +198,7 @@ func readStatus(socket string) statusResult {
 		self.TailscaleIPs = s.Self.TailscaleIPs
 	}
 	out.AppConnector = readConnectorStatus(c, self, p.AppConnector, prefsOK)
+	out.AppConnector.boundLearned(&out.Routes)
 	var h struct {
 		Health *struct{ Warnings map[string]json.RawMessage }
 	}

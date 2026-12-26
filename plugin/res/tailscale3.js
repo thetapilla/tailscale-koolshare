@@ -11,13 +11,13 @@
     // An unset key reads as the backend's default. The installer writes the
     // other defaults; these are on, so an unset value must not read as off.
     var defaults = { tailscale_accept_routes_lan: '1', tailscale_proxy_compat: '1' };
-    var draftPattern = /^(?:[01]{7}|[01]{9}|[01]{10}|[01]{12}|[01]{14})$/;
+    var draftPattern = /^[01]{14}$/;
     var buttons = ['apply_settings', 'core_check', 'core_update', 'core_rollback', 'core_cleanup', 'run_status', 'run_netcheck', 'run_diagnostics'];
     // Software-center httpdb accepts request IDs of at most eight digits.
     var maxRequestId = 99999999, lastId = Math.floor(Math.random() * maxRequestId), timer = null, xhr = null;
     var started = false, stopped = false, inFlight = false, epoch = 0;
     var configReady = false, dirty = false, busy = false, pending = null, submitted = null, job = null, logTarget = null;
-    var configDue = 0, statusDue = 0, interfacesDue = 0, jobDue = 0, logDue = 0;
+    var configDue = 0, statusDue = 0, jobDue = 0, logDue = 0;
     var canUpdate = false, canRollback = false, canCleanup = false, statusGood = false, lastStatus = null;
     // The retention choice is saved as soon as it changes, not by "apply settings".
     // keepWant holds a choice being saved ('0' or '1'), keepSent whether its
@@ -25,13 +25,26 @@
     // answer, until the next status read.
     var keepWant = null, keepDue = Infinity, keepSent = false, keepCheck = null;
     var configNotice = '', statusNotice = '', statusReadNotice = '', baseline = '', refreshingStatus = false;
-    var jobStarted = 0, jobPaused = false, JOB_WINDOW = 15 * 60 * 1000;
-    var routeRows = [], routeSerial = 0, baselineRoutes = '', legacyDraft = 0, routesNotice = '';
+    var jobStarted = 0, jobPaused = false, JOB_WINDOW = 15 * 60 * 1000, SEND_WINDOW = 60 * 1000;
+    var routeRows = [], routeSerial = 0, baselineRoutes = '', routesNotice = '', routesRefused = false;
     // The port is sent only when it changed; portDrafted marks a value typed
     // on this page or restored from an unfinished task, which a config read keeps.
     var portDefault = '22893', baselinePort = portDefault, portDrafted = false;
     var relayPortDefault = '22913', baselineRelayPort = relayPortDefault, relayPortDrafted = false;
-    var connectorKnown = false, connectorDraft = false;
+    var tabs = ['share', 'conn', 'core', 'log', 'watch'], tab = 'share';
+    // The live view: devices by ID with their recent rates, the rows on
+    // screen in order, and the device whose curve and round trips are shown.
+    // watchAt is the router's time of the last read, watchRead the browser's.
+    var WATCH_INTERVAL = 3000, WATCH_SPAN = 60000, WATCH_GAP = 30000;
+    var watchDue = Infinity, devices = {}, deviceOrder = [], selected = '', choice = 0, visit = 0, watchAt = 0, watchRead = 0, choosing = true;
+    var DERP = { ams: '阿姆斯特丹', bom: '孟买', dbi: '迪拜', den: '丹佛', dfw: '达拉斯', fra: '法兰克福', hel: '赫尔辛基', hkg: '香港', iad: '阿什本',
+        jnb: '约翰内斯堡', lax: '洛杉矶', lhr: '伦敦', mad: '马德里', mia: '迈阿密', nai: '内罗毕', nue: '纽伦堡', nyc: '纽约', ord: '芝加哥', par: '巴黎',
+        sao: '圣保罗', sea: '西雅图', sfo: '旧金山', sin: '新加坡', syd: '悉尼', tok: '东京', tor: '多伦多', waw: '华沙' };
+    var shownOrder = '';
+    // The curve covers the last 60 seconds on a 736 by 150 drawing: its plot,
+    // the samples drawn, and the pointer over it.
+    var LEFT = 74, RIGHT = 728, TOP = 10, BOTTOM = 126, RX_COLOR = '#338ced', TX_COLOR = '#e76624';
+    var charted = [], hoverX = null, tipLine = null;
 
     function node(id) { return doc.getElementById(id); }
     function plain(value, limit) {
@@ -39,7 +52,31 @@
     }
     function text(id, value) { var el = node(id); if (el) { el.textContent = plain(value, 8192); } }
     function visible(id, show) { var el = node(id); if (el) { el.style.display = show ? '' : 'none'; } }
-    function connectionNotice() { text('connection_notice', [configNotice, statusNotice].filter(Boolean).join('\n')); }
+    function connectionNotice() {
+        var notice = [configNotice, statusNotice].filter(Boolean).join('\n');
+        text('connection_notice', notice);
+        visible('connection_notice', !!notice);
+    }
+    function strings(value) { return Array.isArray(value) ? value.filter(function (item) { return typeof item === 'string'; }) : []; }
+    // A task's name, state and reason stand above the tabs; its log has its own.
+    function taskState(state, message) {
+        text('job_state', state);
+        text('log_state', state);
+        text('job_message', message || '');
+    }
+    function taskTitle(title) {
+        text('job_title', title);
+        text('log_title', title);
+        visible('task_line', true);
+    }
+    // Sizes count in 1024s: whole bytes, two decimals from KB on.
+    function bytes(value) {
+        var units = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
+        if (typeof value !== 'number' || !isFinite(value) || value < 0) { return '—'; }
+        while (i < 4 && Number(value.toFixed(i ? 2 : 0)) >= 1024) { value /= 1024; i++; }
+        return value.toFixed(i ? 2 : 0) + ' ' + units[i];
+    }
+    function rate(value) { return typeof value === 'number' ? bytes(value) + '/s' : '—'; }
     function readError(error, response, subject) {
         if (error === 'parsererror' || (!error && response && typeof response.result === 'number')) {
             return '软件中心返回的' + subject + '内容无法读取，正在重试。';
@@ -79,12 +116,12 @@
     function recoveryTime(value) {
         var stamp = plain(value), date;
         function two(part) { return part < 10 ? '0' + part : String(part); }
-        if (!stamp || stamp === '0') { return '暂无记录'; }
+        if (!stamp || stamp === '0') { return '没有'; }
         if (!/^[0-9]{1,11}$/.test(stamp)) { return '时间不可用'; }
         date = new Date(Number(stamp) * 1000);
         if (isNaN(date.getTime())) { return '时间不可用'; }
         return date.getFullYear() + '-' + two(date.getMonth() + 1) + '-' + two(date.getDate()) + ' ' +
-            two(date.getHours()) + ':' + two(date.getMinutes()) + ':' + two(date.getSeconds()) + '（本地时间）';
+            two(date.getHours()) + ':' + two(date.getMinutes());
     }
     function errorMessage(value) {
         var code = plain(value), labels = {
@@ -98,7 +135,7 @@
             relay_port_conflict: '中继端口不能与 UDP 端口相同，请换一个端口。',
             local_api_unavailable: '暂时无法读取本机服务状态；请查看运行状态或生成诊断摘要。'
         };
-        return labels[code] || (code ? '操作返回错误：' + code + '。请查看操作日志。' : '请查看操作日志，确认详情后重试。');
+        return labels[code] || (code ? '操作返回错误：' + code + '。请查看日志。' : '请查看日志，确认详情后重试。');
     }
     function snapshot() {
         return keys.map(function (key) { return node(key).checked ? '1' : '0'; }).join('');
@@ -194,6 +231,8 @@
             if (row.input.value.trim()) { row.input.value.trim().split(',').forEach(function () { rows.push(row); }); }
         });
         clearRouteErrors();
+        showTab('share');
+        routesRefused = true;
         routesNotice = message || errorMessage('invalid_custom_routes');
         if (index && (item = rows[Number(index[1]) - 1])) {
             item.input.setAttribute('aria-invalid', 'true'); item.error.textContent = routesNotice;
@@ -201,11 +240,8 @@
     }
     function restoreDraft(task) {
         if (task.method !== 'tailscale_config' || typeof task.draft !== 'string' || !draftPattern.test(task.draft)) { return; }
-        keys.slice(0, task.draft.length).forEach(function (key, index) { node(key).checked = task.draft.charAt(index) === '1'; });
-        // A shorter draft predates later keys; those are read from the router.
-        legacyDraft = task.draft.length < keys.length ? task.draft.length : 0;
-        connectorDraft = task.draft.length >= 10;
-        if (task.draft.length >= 9 && typeof task.routes === 'string') { setRoutes(task.routes); }
+        keys.forEach(function (key, index) { node(key).checked = task.draft.charAt(index) === '1'; });
+        if (typeof task.routes === 'string') { setRoutes(task.routes); }
         if (typeof task.port === 'string' && /^[0-9]{1,5}$/.test(task.port) && node('tailscale_port')) {
             node('tailscale_port').value = task.port; portDrafted = true;
         }
@@ -236,29 +272,27 @@
     }
     function controls() {
         var locked = busy || !configReady, task = activeTask(), settingTask = task && task.method === 'tailscale_config', i;
-        var full = connectorKnown || connectorDraft;
         for (i = 0; i < keys.length; i++) { if (node(keys[i])) { node(keys[i]).disabled = locked; } }
-        node('tailscale_app_connector').disabled = locked || !full;
-        // A sub-option applies only with its parent. Settings after the
-        // connector also need its value: a nine-bit submission cannot carry them.
-        node('tailscale_accept_routes_lan').disabled = locked || !full || !node('tailscale_accept_routes').checked;
-        node('tailscale_app_connector_periodic').disabled = locked || !full || !node('tailscale_app_connector').checked;
-        ['tailscale_proxy_compat', 'tailscale_relay_enable', 'tailscale_relay_port'].forEach(function (key) {
-            if (node(key)) { node(key).disabled = locked || !full; }
-        });
-        visible('app_connector_migration', configReady && !full);
+        // A sub-option applies only with its parent.
+        node('tailscale_accept_routes_lan').disabled = locked || !node('tailscale_accept_routes').checked;
+        node('tailscale_app_connector_periodic').disabled = locked || !node('tailscale_app_connector').checked;
         routeRows.forEach(function (item) { item.input.disabled = locked; item.button.disabled = locked; });
-        if (node('tailscale_port')) { node('tailscale_port').disabled = locked; }
+        ['tailscale_port', 'tailscale_relay_port'].forEach(function (key) { if (node(key)) { node(key).disabled = locked; } });
         if (node('custom_routes_add')) { node('custom_routes_add').disabled = locked || routeRows.length >= 32; }
-        visible('custom_routes_editor', !!node('tailscale_custom_routes_enable').checked);
+        // A refused list shows its fields even while its switch is off, until
+        // that switch is used or the router's own settings are shown again.
+        visible('custom_routes_editor', !!node('tailscale_custom_routes_enable').checked || routesRefused);
         for (i = 0; i < buttons.length; i++) { if (node(buttons[i])) { node(buttons[i]).disabled = locked; } }
         if (node('core_update')) { node('core_update').disabled = locked || !statusGood || !canUpdate || keepWant !== null || keepCheck !== null; }
         if (node('core_rollback')) { node('core_rollback').disabled = locked || !statusGood || !canRollback; }
         if (node('core_cleanup')) { node('core_cleanup').disabled = locked || !statusGood || !canCleanup; }
         if (node('core_keep_previous')) { node('core_keep_previous').disabled = locked || !statusGood || keepWant !== null || keepCheck !== null; }
         visible('job_resume', jobPaused);
+        // The settings are on the first two tabs. An edit waiting there keeps
+        // the button in sight on the others.
+        visible('apply_bar', tab === 'share' || tab === 'conn' || dirty || !!settingTask);
         text('settings_notice', settingTask ? (jobPaused ? '设置结果尚未确认' : pending || submitted ? '正在提交设置…' : job.confirmed ? '正在应用设置…' : '正在确认设置结果…') :
-            !configReady ? (configNotice ? '读取设置失败，正在重试…' : '正在读取设置…') : routesNotice || (dirty ? '设置尚未应用' : ''));
+            !configReady ? (configNotice ? '读取设置失败，正在重试…' : '正在读取设置…') : routesNotice || (dirty ? '有改动还没应用' : ''));
     }
     function schedule(delay) {
         if (stopped || !started) { return; }
@@ -290,7 +324,7 @@
     }
     function readConfig() {
         request({ type: 'GET', url: '/_api/tailscale_', dataType: 'json' }, function (error, response) {
-            var result = unpack(response), data = result && result[0], i, connector;
+            var result = unpack(response), data = result && result[0];
             if (error || !data || typeof data !== 'object') {
                 configDue = clock() + 3000;
                 configNotice = readError(error, response, '设置');
@@ -298,23 +332,13 @@
                 controls();
                 return;
             }
-            connector = data.tailscale_app_connector;
-            connectorKnown = connector === '0' || connector === 0 || connector === false || connector === '1' || connector === 1 || connector === true;
-            if (!connectorKnown && lastStatus && lastStatus.app_connector && typeof lastStatus.app_connector.advertise === 'boolean') {
-                connector = lastStatus.app_connector.advertise; connectorKnown = true;
-            }
-            if (!dirty || legacyDraft) {
-                for (i = 0; i < keys.length; i++) {
-                    if (node(keys[i]) && (!dirty || i >= legacyDraft)) {
-                        node(keys[i]).checked = configured(i === 9 ? connector : data[keys[i]], keys[i]) === '1';
-                    }
-                }
-                if (!dirty || legacyDraft === 7) { setRoutes(typeof data.tailscale_custom_routes === 'string' ? data.tailscale_custom_routes : ''); }
-                legacyDraft = 0;
-                if (!dirty) { connectorDraft = false; }
-            }
-            baseline = keys.map(function (key, index) { return configured(index === 9 ? connector : data[key], key); }).join('');
+            baseline = keys.map(function (key) { return configured(data[key], key); }).join('');
             baselineRoutes = typeof data.tailscale_custom_routes === 'string' ? data.tailscale_custom_routes : '';
+            if (!dirty) {
+                keys.forEach(function (key, index) { if (node(key)) { node(key).checked = baseline.charAt(index) === '1'; } });
+                setRoutes(baselineRoutes);
+                routesRefused = false;
+            }
             // An unset port is the backend's default. An invalid saved value
             // is shown as it is, to be corrected.
             baselinePort = plain(data.tailscale_port, 16) || portDefault;
@@ -332,43 +356,75 @@
             controls();
         });
     }
-    function renderConnector(data, changing) {
-        var appc = data.app_connector, message = '', domains, addresses = [], seen = Object.create(null);
-        if (appc && typeof appc.advertise === 'boolean' && !connectorKnown) {
-            connectorKnown = true;
-            if (!connectorDraft) { node('tailscale_app_connector').checked = appc.advertise; }
-            baseline = baseline.slice(0, 9) + (appc.advertise ? '1' : '0') + baseline.slice(10);
-            if (configReady) { dirty = isDirty(); }
+    // The learned addresses the status lists, each once.
+    function learned(appc) {
+        var addresses = [], seen = Object.create(null), map = appc && appc.learned;
+        if (map && typeof map === 'object' && !Array.isArray(map)) {
+            Object.keys(map).forEach(function (domain) {
+                strings(map[domain]).forEach(function (address) { if (!seen[address]) { seen[address] = true; addresses.push(address); } });
+            });
         }
-        if (appc && appc.advertise === false) { visible('app_connector_status', false); return; }
+        return addresses;
+    }
+    function renderConnector(data, changing) {
+        var appc = data.app_connector, message = '', domains, addresses;
+        if (data.enabled === false || (appc && appc.advertise === false)) { visible('app_connector_status', false); return; }
         if ((!appc || appc.advertise === null) && (changing || refreshingStatus)) { message = changing ? '等待操作完成' : '正在刷新状态…'; }
         else if (!appc || appc.error || appc.advertise !== true) { message = '无法读取应用连接器状态'; }
         else if (!Array.isArray(appc.tags) || !appc.tags.length) {
             message = '本机没有标签，不能作为应用连接器。请在管理控制台为本机添加应用使用的标签。';
         } else {
-            domains = Array.isArray(appc.assigned_domains) ? appc.assigned_domains.filter(function (value) { return typeof value === 'string'; }) : [];
+            domains = strings(appc.assigned_domains);
             if (!domains.length) { message = '后台没有给本机的标签分配应用，请检查管理控制台的 Apps 设置。'; }
             else {
-                if (appc.learned && typeof appc.learned === 'object' && !Array.isArray(appc.learned)) {
-                    Object.keys(appc.learned).forEach(function (domain) {
-                        if (Array.isArray(appc.learned[domain])) {
-                            appc.learned[domain].forEach(function (address) {
-                                if (typeof address === 'string' && !seen[address]) { seen[address] = true; addresses.push(address); }
-                            });
-                        }
-                    });
-                }
-                message = '已分配：' + domains.join('、') + '；已学习 ' + addresses.length + ' 个地址' +
+                addresses = learned(appc);
+                message = '已分配：' + domains.join('、') + '；已学习 ' + Math.max(addresses.length, Number(appc.learned_total) || 0) + ' 个地址' +
                     (addresses.length && addresses.length <= 8 ? '：' + addresses.join('、') : '');
             }
         }
         text('app_connector_status', message);
         visible('app_connector_status', true);
     }
+    // One sentence: the service, its connection and the memory it holds.
+    function stateSentence(data, changing) {
+        var states = { Running: data.online === true ? '已连接 Tailnet' : data.online === false ? '未连接 Tailnet' : '', NeedsLogin: '等待登录',
+            NeedsMachineAuth: '等待设备授权，请在管理控制台批准', Stopped: '已断开 Tailnet', Starting: '正在连接 Tailnet', NoState: '尚未就绪', InUseOtherUser: '被其他用户占用' };
+        var state = data.backend_state, memory = data.memory_kb;
+        if (changing) { return changing; }
+        if (refreshingStatus) { return '正在刷新状态…'; }
+        if (data.enabled === false) { return '未启用'; }
+        if (state === 'Unavailable') { return '暂时无法读取'; }
+        if (!Object.prototype.hasOwnProperty.call(states, state)) { return '状态未知（' + plain(state, 64) + '）'; }
+        return ['运行中', states[state], typeof memory === 'number' && memory > 0 ? '占用内存 ' + Math.max(1, Math.round(memory / 1024)) + ' MB' : '']
+            .filter(Boolean).join('，');
+    }
+    function renderAddresses(value) {
+        var cell = node('own_addresses'), ips = strings(value).slice(0, 8);
+        if (!cell) { return; }
+        cell.textContent = ips.length ? '' : '—';
+        ips.forEach(function (ip, index) {
+            var part = doc.createElement('span');
+            part.textContent = plain(ip, 64);
+            part.className = 'ts_ib' + (index ? ' ts_gap' : '');
+            cell.appendChild(part);
+        });
+    }
+    // A route is in effect when the control plane made this device its primary
+    // router. The list leaves out what the connector learned, which has its own
+    // line.
+    function renderRoutes(data) {
+        var routes = data.routes || {}, primary = strings(routes.primary), effective = [], waiting = [];
+        strings(routes.advertised).forEach(function (route) {
+            (primary.indexOf(route) < 0 ? waiting : effective).push(route);
+        });
+        text('routes_effective', effective.join('、'));
+        visible('routes_effective_row', !!effective.length);
+        text('routes_waiting', waiting.join('、'));
+        visible('routes_waiting_row', !!waiting.length);
+    }
     function renderStatus(data) {
-        var core = data.core || {}, watchdog = data.watchdog || {}, changing = transition();
-        var labels = { Running: '运行中', NeedsLogin: '等待登录，请登录并授权', NeedsMachineAuth: '等待设备授权，请在管理控制台批准', Stopped: '已停止', Starting: '启动中', NoState: '尚未就绪', InUseOtherUser: '被其他用户占用', Unavailable: '暂时无法读取' };
-        var health = Array.isArray(data.health_messages) ? data.health_messages.filter(function (item) { return typeof item === 'string'; }).slice(0, 12).join('\n') : '';
+        var core = data.core || {}, watchdog = data.watchdog || {}, traffic = data.traffic || {}, changing = transition();
+        var health = strings(data.health_messages).slice(0, 12).join('\n');
         var auth = safeAuth(data.auth_url), link = node('auth_link');
         var installed = plain(core.installed), current = plain(data.core_version) || installed;
         var available = coreLabel(core.available, core.available_build), previous = coreLabel(core.previous, core.previous_build);
@@ -382,18 +438,15 @@
         bitness = { arm: '32 位', arm64: '64 位' }[core.arch];
         text('core_current', currentLabel ? currentLabel + (bitness ? '，' + bitness : '') : '版本不可用');
         text('core_latest', available ? available + (core.update_available === false ? '（与当前核心相同）' : '') : '暂无检查结果');
-        text('core_rollback_target', canRollback && previous ? '将回退到 ' + previous : '');
+        text('core_rollback_target', canRollback && previous ? '可回退到 ' + previous : '');
         visible('core_rollback_target', canRollback && !!previous);
-        text('daemon_state', changing || (refreshingStatus ? '正在刷新状态…' : data.enabled === false ? '未启用' : labels[data.backend_state] || '状态未知（' + plain(data.backend_state) + '）'));
-        text('tailnet_state', changing ? '等待操作完成' : refreshingStatus ? '正在刷新状态…' : data.online === true ? '已连接' : data.online === false ? '未连接' : '暂不可用');
-        text('monitoring_state', changing ? '等待操作完成' : refreshingStatus ? '正在刷新状态…' : data.monitoring_available === true ? '可用' : '暂不可用');
-        text('watchdog_state', (watchdog.enabled === true ? '已启用' : '已关闭') + ' · 24 小时内尝试恢复 ' + (Number(watchdog.count_24h) >= 0 ? Math.floor(Number(watchdog.count_24h)) : 0) + ' 次');
+        text('daemon_state', stateSentence(data, changing));
+        renderAddresses(data.ips);
+        text('traffic_rx', bytes(traffic.rx));
+        text('traffic_tx', bytes(traffic.tx));
+        text('lan_cidr', plain(data.lan, 64) || '本机局域网');
         text('watchdog_recovery', recoveryTime(watchdog.last_recovery));
-        if (data.routes && Array.isArray(data.routes.advertised) && Array.isArray(data.routes.primary)) {
-            text('routes_advertised', data.routes.advertised.filter(function (value) { return typeof value === 'string'; }).join('、') || '无');
-            text('routes_primary', data.routes.primary.filter(function (value) { return typeof value === 'string'; }).join('、') || '无');
-            visible('routes_status', true);
-        } else { visible('routes_status', false); }
+        renderRoutes(data);
         renderConnector(data, changing);
         renderCompat(data, changing);
         renderRelay(data, changing);
@@ -406,28 +459,28 @@
             else { link.removeAttribute('href'); }
         }
         visible('auth_link', !!auth);
+        watchControl();
         controls();
     }
     function renderCompat(data, changing) {
-        var compat = data.proxy_compat && typeof data.proxy_compat === 'object' ? data.proxy_compat : {};
-        var mark = compat.src_valid_mark, notes = [];
-        notes.push(mark === 0 || mark === 1 ? '内核参数 src_valid_mark 当前为 ' + mark : '暂时无法读取内核参数 src_valid_mark');
+        var compat = data.proxy_compat && typeof data.proxy_compat === 'object' ? data.proxy_compat : {}, message = '';
         if (compat.enabled === true && compat.supported === false) {
-            notes.push('当前核心不支持兼容模式，需要 1.106 或更新的核心');
-        } else if (compat.enabled === true && mark === 1 && data.enabled === true && !changing && !refreshingStatus) {
-            notes.push('兼容模式没有生效：参数被改回了 1，重新应用设置后恢复');
+            message = '当前核心不支持，需要 1.106 或更新的核心。';
+        } else if (compat.enabled === true && compat.src_valid_mark === 1 && data.enabled === true && !changing && !refreshingStatus) {
+            message = '没有生效：内核参数 src_valid_mark 被改回了 1，重新应用设置后恢复。';
         }
-        text('proxy_compat_state', notes.join('；'));
+        text('proxy_compat_state', message);
+        visible('proxy_compat_state', !!message);
     }
     function renderRelay(data, changing) {
         var relay = data.relay && typeof data.relay === 'object' ? data.relay : {}, message = '';
         if (relay.enabled === true && !changing && !refreshingStatus) {
             if (relay.supported === false) {
-                message = '当前核心不支持对等中继，需要 1.86 或更新的核心';
+                message = '当前核心不支持对等中继，需要 1.86 或更新的核心。';
             } else if (relay.listening === true && typeof relay.port === 'number') {
                 message = '正在监听 UDP 端口 ' + relay.port + (typeof relay.sessions === 'number' ? '，当前中继会话 ' + relay.sessions + ' 个' : '');
             } else if (relay.listening === false && data.enabled === true && data.backend_state === 'Running') {
-                message = '中继没有在监听；端口可能被其他程序占用，请查看操作日志或生成诊断摘要';
+                message = '中继没有在监听；端口可能被其他程序占用，请查看日志或生成诊断摘要。';
             }
         }
         text('relay_status', message);
@@ -443,9 +496,10 @@
                 statusReadNotice = readError(error, response, '状态');
                 statusNotice = statusReadNotice;
                 connectionNotice();
-                if (lastStatus) { refreshStatus(); }
+                // The link may have expired; only a new status brings one.
+                if (lastStatus) { lastStatus.auth_url = ''; refreshStatus(); }
                 else {
-                    ['plugin_version', 'core_current', 'daemon_state', 'tailnet_state', 'monitoring_state', 'watchdog_recovery'].forEach(function (field) {
+                    ['plugin_version', 'core_current', 'daemon_state', 'watchdog_recovery'].forEach(function (field) {
                         text(field, '暂时无法读取');
                     });
                 }
@@ -465,29 +519,6 @@
             }
             renderStatus(data);
             statusDue = clock() + 5000;
-        });
-    }
-    function readInterfaces() {
-        rpc('tailscale_tsnets', [1], '', null, function (error, response) {
-            var data = unpack(response), body = node('interfaces_body');
-            interfacesDue = clock() + (error ? 5000 : 11000);
-            if (error || !data || !Array.isArray(data.interfaces)) {
-                text('interfaces_notice', '暂时无法读取网络接口，正在重试…');
-                return;
-            }
-            if (body) {
-                while (body.firstChild) { body.removeChild(body.firstChild); }
-                data.interfaces.slice(0, 32).forEach(function (item) {
-                    var row = doc.createElement('tr');
-                    ['if', 'ip', 'rx', 'tx'].forEach(function (key) {
-                        var cell = doc.createElement('td');
-                        cell.textContent = plain(item && item[key], 256);
-                        row.appendChild(cell);
-                    });
-                    body.appendChild(row);
-                });
-            }
-            text('interfaces_notice', data.interfaces.length ? '' : '暂无 Tailscale 地址；连接后会自动刷新。');
         });
     }
     // Without a definite answer the save is not sent again: another page may
@@ -535,11 +566,8 @@
         logTarget = null;
         logDue = Infinity;
         savePending(job);
-        text('job_id', action.id);
-        text('job_title', action.title);
-        text('job_state', uncertain ? '正在确认操作是否已接收…' : '已接收，正在处理…');
-        text('job_message', uncertain ? '连接暂时中断。正在查询同一任务，请勿重复提交。' : '');
-        visible('task_panel', true);
+        taskTitle(action.title);
+        taskState(uncertain ? '正在确认操作是否已接收…' : '已接收，正在处理…', uncertain ? '连接暂时中断。正在查询同一任务，请勿重复提交。' : '');
         refreshStatus();
         controls();
     }
@@ -554,8 +582,7 @@
                 savePending(null);
                 busy = false;
                 routeError('设置内容过长，软件中心未接收请求。请缩短自定义网段列表后重新应用。');
-                text('job_state', '操作未被接收');
-                text('job_message', routesNotice);
+                taskState('操作未被接收', routesNotice);
                 refreshStatus();
                 controls();
                 return;
@@ -563,9 +590,10 @@
             if (!error && result && result.accepted === false) {
                 savePending(null);
                 busy = false;
-                text('job_state', result.error === 'busy' ? '有其他操作正在进行，请稍后重试。' : '操作未被接收');
                 if (result.error === 'invalid_custom_routes') { routeError(result.detail); }
-                text('job_message', result.error === 'busy' ? '' : result.error === 'invalid_custom_routes' ? routesNotice : errorMessage(result.error));
+                else if (/^(?:invalid_port|invalid_relay_port|relay_port_conflict)$/.test(result.error)) { showTab('conn'); }
+                taskState(result.error === 'busy' ? '有其他操作正在进行，请稍后重试。' : '操作未被接收',
+                    result.error === 'busy' ? '' : result.error === 'invalid_custom_routes' ? routesNotice : errorMessage(result.error));
                 refreshStatus();
                 controls();
                 return;
@@ -596,9 +624,7 @@
                 configDue = 0;
                 configReady = false;
                 statusDue = 0;
-                interfacesDue = 0;
-                text('job_state', '任务结果无法确认');
-                text('job_message', '未找到任务记录。当前没有操作正在运行，请核对设置和状态后按需重试。');
+                taskState('任务结果无法确认', '未找到任务记录。当前没有操作正在运行，请核对设置和状态后按需重试。');
                 refreshStatus();
                 controls();
                 return;
@@ -608,12 +634,15 @@
                 text('job_message', '任务状态暂不可用，正在重试。请勿重复提交。');
                 return;
             }
-            text('job_message', plain(data.message) || (data.state === 'failed' ? '请查看操作日志了解原因。' : ''));
             terminal = data.state !== 'running';
             job.phase = plain(data.phase);
             job.confirmed = true;
             savePending(job);
-            text('job_state', { running: '正在处理…', success: '操作完成', failed: '操作失败', rolled_back: '核心切换未完成，已恢复上一核心' }[data.state]);
+            // The state says it all once a task succeeded or was undone, and
+            // before its first step.
+            taskState({ running: '正在处理…', success: '操作完成', failed: '操作失败', rolled_back: '核心切换未完成，已恢复上一核心' }[data.state],
+                data.state === 'failed' ? plain(data.message) || '原因见日志' :
+                    data.state === 'rolled_back' || (data.state === 'running' && job.phase !== 'accepted') ? plain(data.message) : '');
             if (logTarget !== expected) { logDue = 0; }
             logTarget = expected;
             if (terminal) {
@@ -625,7 +654,6 @@
                 savePending(null);
                 logDue = 0;
                 statusDue = 0;
-                interfacesDue = 0;
             }
             refreshStatus();
             controls();
@@ -647,6 +675,235 @@
             visible('log_retry', !job && !!error);
         });
     }
+    function showTab(name) {
+        if (tab !== name) { visit++; }
+        tab = name;
+        tabs.forEach(function (item) {
+            visible('pane_' + item, item === name);
+            if (node('tab_' + item)) { node('tab_' + item).setAttribute('aria-selected', String(item === name)); }
+        });
+        // Opening the live view may pick a device; a choice made stays.
+        choosing = choosing || name !== 'watch';
+        watchControl();
+        controls();
+    }
+    // The live view asks only while it is on screen and the service is on.
+    function watching() {
+        return tab === 'watch' && !stopped && doc.hidden !== true && !!lastStatus && lastStatus.enabled === true;
+    }
+    function watchControl() {
+        if (!watching()) {
+            watchDue = Infinity;
+            if (tab === 'watch' && lastStatus && lastStatus.enabled === false) {
+                devices = {}; deviceOrder = []; selected = '';
+                renderDevices('启用 Tailscale 后才能观测。');
+            }
+        } else if (watchDue === Infinity) {
+            watchDue = 0;
+            schedule(0);
+        }
+    }
+    function readDevices() {
+        var asked = selected, turn = choice, since = clock(), seen = visit;
+        rpc('tailscale_peers', asked ? [asked] : [], '', null, function (error, response) {
+            var data = unpack(response);
+            // Asked for before this tab was left and opened again: this visit
+            // picks its device from a read of its own.
+            if (seen !== visit) { watchDue = watching() ? clock() : Infinity; return; }
+            if (error || !data || data.schema !== 1 || !Array.isArray(data.peers) || typeof data.at !== 'number') {
+                if (clock() - watchRead > WATCH_GAP) { forgetRates(); }
+                renderDevices('暂时无法读取设备，正在重试…');
+            } else {
+                watchRead = clock();
+                // An answer to an earlier choice says nothing about this one,
+                // even when both chose the same device.
+                updateDevices(data, turn === choice ? asked : '');
+                renderDevices(data.backend_state !== 'Running' ? '还没连上 Tailnet。' : !deviceOrder.length ? 'Tailnet 里没有其他设备。' :
+                    '点一台设备看它的曲线和延迟。每 3 秒刷新一次，离开这个标签页就停。' + (Number(data.more) > 0 ? '另有 ' + Math.floor(Number(data.more)) + ' 台没有列出。' : ''));
+            }
+            // A device chosen meanwhile is asked for at once.
+            watchDue = !watching() ? Infinity : turn !== choice ? clock() : Math.max(clock(), since + WATCH_INTERVAL);
+        });
+    }
+    // What was read this long ago is not "now" any more.
+    function forgetRates() {
+        deviceOrder.forEach(function (id) {
+            var item = devices['n:' + id];
+            item.now = null;
+            item.samples = [];
+            if (item.pings) { item.pings.last = null; item.pings.late = false; }
+        });
+    }
+    // A rate is the difference between two reads of the core's counters. A
+    // counter that fell started again at zero. A gap that is not some seconds,
+    // as after the router set its clock, gives no rate and a new curve.
+    function updateDevices(data, asked) {
+        var known = devices, gap = data.at - watchAt, usable = gap > 0 && gap <= WATCH_GAP;
+        function grown(now, before) { return (now >= before ? now - before : now) * 1000 / gap; }
+        devices = {};
+        deviceOrder = [];
+        watchAt = data.at;
+        data.peers.forEach(function (peer) {
+            var id = peer ? plain(peer.id, 64) : '', old, item;
+            if (!/^[A-Za-z0-9]+$/.test(id) || devices['n:' + id]) { return; }
+            old = known['n:' + id];
+            item = { id: id, name: plain(peer.name, 80), path: plain(peer.path, 16), region: plain(peer.region, 32), rx: Number(peer.rx) || 0, tx: Number(peer.tx) || 0,
+                now: null, samples: [], pings: old ? old.pings : null };
+            if (old && usable) {
+                item.now = { at: data.at, rx: grown(item.rx, old.rx), tx: grown(item.tx, old.tx) };
+                item.samples = old.samples.filter(function (sample) { return data.at - sample.at <= WATCH_SPAN; }).concat(item.now);
+            }
+            devices['n:' + id] = item;
+            deviceOrder.push(id);
+        });
+        if (selected && (!devices['n:' + selected] || (choosing && devices['n:' + selected].path === 'offline'))) { selected = ''; }
+        if (choosing && !selected) {
+            deviceOrder.some(function (id) {
+                if (!/^(?:direct|relay|derp)$/.test(devices['n:' + id].path)) { return false; }
+                choose(id);
+                return true;
+            });
+        }
+        choosing = false;
+        if (asked && asked === selected) { countPing(devices['n:' + asked], data.ping); }
+    }
+    function choose(id) {
+        selected = id;
+        choice++;
+        devices['n:' + id].pings = { last: null, late: false, warm: false, sent: 0, lost: 0, sum: 0 };
+    }
+    // The first round trip after choosing a device also opens the connection
+    // to it, so it is shown but counts neither as average nor as loss.
+    function countPing(item, ping) {
+        var pings = item.pings, ms = ping && ping.id === item.id && typeof ping.ms === 'number' ? ping.ms : null;
+        if (!ping || ping.id !== item.id) { pings.last = null; pings.late = false; return; }
+        pings.last = ms;
+        pings.late = ms === null;
+        if (!pings.warm) { pings.warm = true; return; }
+        pings.sent++;
+        if (ms === null) { pings.lost++; } else { pings.sum += ms; }
+    }
+    function pathLabel(item) {
+        var labels = { direct: '直连', relay: '对等中继', idle: '空闲', offline: '离线' };
+        if (item.path === 'derp') { return 'DERP ' + (Object.prototype.hasOwnProperty.call(DERP, item.region) ? DERP[item.region] : item.region); }
+        return Object.prototype.hasOwnProperty.call(labels, item.path) ? labels[item.path] : '未知';
+    }
+    function deviceRow(id) {
+        var row = doc.createElement('tr'), i, cell;
+        for (i = 0; i < 4; i++) { cell = doc.createElement('td'); row.appendChild(cell); }
+        function pick() {
+            var item = devices['n:' + id];
+            if (!item || item.path === 'offline' || selected === id) { return; }
+            choose(id);
+            watchDue = watching() ? 0 : Infinity;
+            renderDevices();
+            schedule(0);
+        }
+        // Not through jQuery: the firmware's version keeps such handlers for as
+        // long as the page is open, also those of rows replaced since.
+        row.onclick = pick;
+        row.onkeydown = function (event) { if (event && (event.which === 13 || event.which === 32)) { if (event.preventDefault) { event.preventDefault(); } pick(); } };
+        return row;
+    }
+    // Rows are rebuilt only when the devices or their order changed, so a
+    // click never lands on a row that was just replaced.
+    function renderDevices(notice) {
+        var body = node('peers_body'), order = deviceOrder.join(' ');
+        if (!body) { return; }
+        if (notice !== undefined) { text('peers_notice', notice); }
+        if (order !== shownOrder) {
+            while (body.firstChild) { body.removeChild(body.firstChild); }
+            deviceOrder.forEach(function (id) { body.appendChild(deviceRow(id)); });
+            shownOrder = order;
+        }
+        deviceOrder.forEach(function (id, index) {
+            var item = devices['n:' + id], row = body.children[index], off, values;
+            if (!item) { return; }
+            off = item.path === 'offline';
+            values = [item.name, pathLabel(item), off ? '—' : rate(item.now && item.now.rx), off ? '—' : rate(item.now && item.now.tx)];
+            values.forEach(function (value, cell) { row.children[cell].textContent = value; });
+            row.className = off ? 'ts_off' : '';
+            row.setAttribute('aria-selected', String(id === selected));
+            if (off) { row.removeAttribute('tabindex'); } else { row.setAttribute('tabindex', '0'); }
+        });
+        renderDevice();
+    }
+    function renderDevice() {
+        var item = selected && devices['n:' + selected], pings = item && item.pings;
+        visible('peer_detail', !!item);
+        if (!item) { return; }
+        text('peer_name', item.name);
+        text('peer_latency', pings.late ? '没有回应' : pings.last === null ? '—' : pings.last.toFixed(1) + ' ms');
+        text('peer_average', pings.sent > pings.lost ? (pings.sum / (pings.sent - pings.lost)).toFixed(1) + ' ms' : '—');
+        text('peer_loss', pings.sent ? pings.lost + ' / ' + pings.sent : '—');
+        drawChart(item.samples);
+    }
+    function chartX(at) { return RIGHT - (watchAt - at) / WATCH_SPAN * (RIGHT - LEFT); }
+    function niceTop(most) {
+        var unit = 1, steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000], i;
+        if (!(most > 1024)) { return 1024; }
+        while (most / unit > 1024) { unit *= 1024; }
+        for (i = 0; i < steps.length; i++) { if (most / unit <= steps[i]) { return steps[i] * unit; } }
+        return 1024 * unit;
+    }
+    function shape(parent, name, attributes, label) {
+        var el = doc.createElementNS('http://www.w3.org/2000/svg', name);
+        Object.keys(attributes).forEach(function (key) { el.setAttribute(key, attributes[key]); });
+        if (label !== undefined) { el.textContent = label; }
+        parent.appendChild(el);
+        return el;
+    }
+    function drawChart(samples) {
+        var svg = node('peer_chart'), top = 0;
+        if (!svg) { return; }
+        while (svg.firstChild) { svg.removeChild(svg.firstChild); }
+        samples.forEach(function (sample) { top = Math.max(top, sample.rx, sample.tx); });
+        top = niceTop(top);
+        charted = samples;
+        [0, 0.5, 1].forEach(function (part) {
+            var y = BOTTOM - (BOTTOM - TOP) * part;
+            shape(svg, 'line', { x1: LEFT, x2: RIGHT, y1: y, y2: y, stroke: '#4b585c', 'stroke-width': 1 });
+            shape(svg, 'text', { x: LEFT - 8, y: y + 4, 'text-anchor': 'end', fill: '#d4d8da', 'font-size': 11 }, part ? bytes(top * part).replace('.00', '') + '/s' : '0');
+        });
+        [['60 秒前', LEFT, 'start'], ['30 秒前', (LEFT + RIGHT) / 2, 'middle'], ['现在', RIGHT, 'end']].forEach(function (mark) {
+            shape(svg, 'text', { x: mark[1], y: 144, 'text-anchor': mark[2], fill: '#d4d8da', 'font-size': 11 }, mark[0]);
+        });
+        [['rx', RX_COLOR], ['tx', TX_COLOR]].forEach(function (line) {
+            var path = samples.map(function (sample, index) {
+                return (index ? 'L' : 'M') + chartX(sample.at).toFixed(1) + ' ' + (BOTTOM - (BOTTOM - TOP) * sample[line[0]] / top).toFixed(1);
+            });
+            // One sample alone is a dot: a line back to itself with round ends.
+            if (path.length === 1) { path.push(path[0].replace('M', 'L')); }
+            if (path.length) { shape(svg, 'path', { d: path.join(''), fill: 'none', stroke: line[1], 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }); }
+        });
+        tipLine = null;
+        chartTip();
+    }
+    // Shows the sample nearest to the pointer, also after the curve moved on
+    // below a pointer at rest.
+    function chartTip() {
+        var tip = node('peer_tip'), svg = node('peer_chart'), sample = null, x;
+        if (hoverX !== null) {
+            charted.forEach(function (item) { if (!sample || Math.abs(chartX(item.at) - hoverX) < Math.abs(chartX(sample.at) - hoverX)) { sample = item; } });
+        }
+        if (tipLine) { svg.removeChild(tipLine); tipLine = null; }
+        tip.style.display = sample ? 'block' : 'none';
+        if (!sample) { return; }
+        x = chartX(sample.at);
+        tipLine = shape(svg, 'line', { x1: x, x2: x, y1: TOP, y2: BOTTOM, stroke: '#d4d8da', 'stroke-width': 1 });
+        while (tip.firstChild) { tip.removeChild(tip.firstChild); }
+        [Math.round((watchAt - sample.at) / 1000) + ' 秒前', '接收 ' + rate(sample.rx), '发送 ' + rate(sample.tx)].forEach(function (value) {
+            var line = doc.createElement('div');
+            line.textContent = value;
+            tip.appendChild(line);
+        });
+        tip.style.left = (x > 560 ? x - 158 : x + 12) + 'px';
+    }
+    function chartHover(event) {
+        var box = node('peer_chart').getBoundingClientRect();
+        hoverX = (event.clientX - box.left) * 736 / (box.width || 736);
+        chartTip();
+    }
     function pump() {
         var now = clock(), due, next = null;
         if (stopped || !started || inFlight) { return; }
@@ -658,11 +915,11 @@
             controls();
         }
         // Select the oldest due request so a slow, failing endpoint cannot starve
-        // the others. Ties retain save/task/config/status/interface order.
+        // the others. Ties retain save/task/config/status/device order.
         due = Infinity;
         [[keepWant !== null ? keepDue : Infinity, saveKeep],
             [job && !jobPaused ? jobDue : Infinity, readJob], [logTarget ? logDue : Infinity, readLog],
-            [configDue, readConfig], [statusDue, readStatus], [interfacesDue, readInterfaces]].forEach(function (entry) {
+            [configDue, readConfig], [statusDue, readStatus], [watchDue, readDevices]].forEach(function (entry) {
             if (entry[0] < due) { due = entry[0]; next = entry[1]; }
         });
         if (next && due <= now) { next(); return; }
@@ -686,38 +943,32 @@
         } else if (method === 'tailscale_core') { pending.intent = params[0]; }
         logTarget = null;
         logDue = Infinity;
-        text('task_log', '');
         if (node('task_log')) { node('task_log').value = ''; }
-        text('job_id', pending.id);
-        text('job_title', title);
-        text('job_state', '正在提交…');
-        text('job_message', '');
+        taskTitle(title);
+        taskState('正在提交…');
         text('log_notice', '');
         visible('log_retry', false);
-        visible('task_panel', true);
         refreshStatus();
         controls();
         schedule(0);
         return true;
     }
     function apply() {
-        var bits, params, port = portDraft(), relayPort = relayPortDraft(), full = connectorKnown || connectorDraft;
+        var params, port = portDraft(), relayPort = relayPortDraft(), valid;
         if (busy || !configReady) { return false; }
-        // Without the connector's value the relay settings cannot be sent.
-        if (!portHint() || (full && !relayPortHint())) { controls(); return false; }
+        // Check both, so each marks its field, and show the tab they are on.
+        valid = portHint();
+        valid = relayPortHint() && valid;
+        if (!valid) { showTab('conn'); return false; }
         // httpdb writes fields before dispatch. Keep the snapshot in params so
         // only the locked backend operation can change persisted settings.
-        // An upgrade may leave the connector setting unset until the daemon can
-        // report its existing preference. A nine-bit request preserves it, and
-        // the settings after it, meanwhile.
-        bits = snapshot().slice(0, full ? keys.length : 9);
         clearRouteErrors();
-        params = ['web_submit', bits, routesWire(routesDraft())];
+        params = ['web_submit', snapshot(), routesWire(routesDraft())];
         // Only a changed port is sent: an unchanged one stays as saved, even
         // if another page changed it meanwhile. "-" keeps the UDP port when
         // only the relay port changed.
         if (port !== baselinePort) { params.push(port); }
-        if (full && relayPort !== baselineRelayPort) {
+        if (relayPort !== baselineRelayPort) {
             if (params.length === 3) { params.push('-'); }
             params.push(relayPort);
         }
@@ -732,7 +983,8 @@
         setRoutes('');
         keys.forEach(function (key) {
             bind(key, 'change', function () {
-                if (key === 'tailscale_app_connector' && !busy && configReady) { connectorDraft = true; }
+                // Switched off by hand, the route list is put away.
+                if (key === 'tailscale_custom_routes_enable') { routesRefused = false; }
                 draftChanged();
                 // Whether the relay port conflicts depends on the relay switch.
                 if (key === 'tailscale_relay_enable') { relayPortHint(); }
@@ -771,6 +1023,12 @@
         bind('core_cleanup', 'click', function () {
             if (!busy && canCleanup && statusGood && ask('将删除当前核心以外的所有旧版核心，之后无法回退。是否继续？')) { action('tailscale_core', ['cleanup'], '清理旧版核心'); }
         });
+        tabs.forEach(function (name) { bind('tab_' + name, 'click', function () { showTab(name); }); });
+        bind('show_log', 'click', function () { showTab('log'); });
+        // The browser reports a page put in the background; the live view rests.
+        $(doc).on('visibilitychange', watchControl);
+        bind('peer_chart', 'mousemove', chartHover);
+        bind('peer_chart', 'mouseleave', function () { hoverX = null; chartTip(); });
         bind('run_status', 'click', function () { action('tailscale_status', [], '连接详情'); });
         bind('run_netcheck', 'click', function () { action('tailscale_ncheck', [], '网络检查'); });
         bind('run_diagnostics', 'click', function () { action('tailscale_diagnostics', [], '生成诊断摘要'); });
@@ -787,7 +1045,7 @@
                 intent: plain(saved.intent), targetEnabled: saved.targetEnabled === true, draft: saved.draft, routes: saved.routes, port: saved.port, relayPort: saved.relayPort,
                 phase: 'confirming', startedAt: saved.startedAt, reloadConfig: saved.reloadConfig === true }, true);
         }
-        controls();
+        showTab('share');
         schedule(0);
     }
     function stop() {
@@ -800,14 +1058,22 @@
         if (xhr && typeof xhr.abort === 'function') { xhr.abort(); }
         xhr = null;
         inFlight = false;
+        watchDue = Infinity;
     }
     function resume() {
         if (!started || !stopped) { return; }
         stopped = false;
+        // An operation still waiting to be sent goes now, unless the page was
+        // away for so long that it may no longer be wanted.
+        if (pending && clock() - pending.startedAt > SEND_WINDOW) {
+            pending = null;
+            busy = false;
+            taskState('操作没有提交', '离开页面时还没有发出。需要的话，请重新操作。');
+        }
         statusGood = false;
         controls();
         statusDue = 0;
-        interfacesDue = 0;
+        watchControl();
         schedule(0);
     }
     return { init: init, stop: stop, resume: resume, apply: apply, safeAuth: safeAuth };

@@ -15,7 +15,7 @@ ts_init && ts_lock || { printf '%s\n' '无法准备卸载，或有其他操作�
 trap 'ts_unlock' EXIT
 trap 'exit 1' HUP INT TERM
 if [ -e "$DATA/update.txn" ] || [ -L "$DATA/update.txn" ]; then
-    printf '%s\n' '上次核心操作尚未恢复。请在插件页面重试核心操作，并查看操作日志后再卸载。' >&2
+    printf '%s\n' '上次核心操作尚未恢复。请在插件页面重试核心操作，并查看日志后再卸载。' >&2
     exit 1
 fi
 ts_stop || exit 1
@@ -25,12 +25,11 @@ if ! ts_lan_rules_clear; then
     sleep 1
     ts_lan_rules_clear || printf '%s\n' '局域网设备的路由规则未能删除，重启路由器后会消失；Tailscale 已停止，这些规则不再改变流量的去向。' >&2
 fi
-# Preserve identity and existing user settings. The connector preference is
-# re-imported from the core on a future installation.
-for name in tailscale_config tailscale_fettle tailscale_tsnets tailscale_status tailscale_ncheck tailscale_watchdog tailscale_lib.sh tailscale_core tailscale_core_lib.sh tailscale_job tailscale_diagnostics; do
+# Preserve identity and existing user settings.
+for name in tailscale_config tailscale_fettle tailscale_peers tailscale_status tailscale_ncheck tailscale_watchdog tailscale_lib.sh tailscale_core tailscale_core_lib.sh tailscale_job tailscale_diagnostics; do
     rm -f "$KSROOT/scripts/$name" || exit 1
 done
-rm -f "$KSROOT/bin/tailscale" "$KSROOT/bin/tailscaled" "$KSROOT/bin/tailscale.combined" "$KSROOT/bin/tsks-helper" \
+rm -f "$KSROOT/bin/tailscale" "$KSROOT/bin/tailscaled" "$KSROOT/bin/tsks-helper" \
     "$KSROOT/init.d/S96tailscale.sh" "$KSROOT/init.d/N96tailscale.sh" \
     "$KSROOT/res/icon-$MODULE.png" "$KSROOT/res/tailscale3.js" "$KSROOT/res/LICENSE.plugin-notice.txt" "$KSROOT/res/LICENSE.tailscale.txt" \
     "$KSROOT/webs/Module_$MODULE.asp" "$KSROOT/scripts/uninstall_$MODULE.sh" || exit 1
@@ -42,9 +41,7 @@ done
 if [ -d "$DATA/cores" ] && [ ! -L "$DATA/cores" ]; then rm -rf "$DATA/cores" || exit 1; fi
 rm -f "$DATA/current" "$DATA/previous" "$DATA/release.pub" "$DATA/available.json" "$DATA/available.signed.json" "$DATA/available-release.json" "$DATA/update.state" || exit 1
 rmdir "$DATA" 2>/dev/null || :
-for key in tailscale_app_connector tailscale_version; do
-    dbus remove "$key" || exit 1
-done
+dbus remove tailscale_version || exit 1
 for key in version install name title description author link; do
     dbus remove "softcenter_module_${MODULE}_$key" || exit 1
 done

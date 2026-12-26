@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -131,6 +132,20 @@ class PackagingTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "software-center installer guard"):
                         self.packages()
                     self.assertFalse(self.out.exists())
+
+    def test_a_file_that_git_does_not_track_stops_the_packaging(self):
+        # A script would be installed on every router, whatever it holds.
+        git = lambda *args: subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        git("init", "-q")
+        git("add", "-f", "plugin")
+        self.packages()
+        for stray in ("scripts/tailscale_backup", "res/.DS_Store"):
+            with self.subTest(stray=stray):
+                path = self.root / "plugin" / stray
+                path.write_text("left behind")
+                with self.assertRaisesRegex(ValueError, "does not track: plugin/" + stray):
+                    self.packages()
+                path.unlink()
 
     def test_same_version_replaces_canonical_archives(self):
         paths = self.packages()

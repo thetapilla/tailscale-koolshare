@@ -5,22 +5,30 @@ ID=${1:-}; job=${2:-}
 ts_job_id "$ID" && ts_job_id "$job" || exit 1
 # The record in RUN, which only this plugin writes; WEB holds the page's copy.
 file=$RUN/job-$job.json
-if [ -f "$file" ] && [ ! -L "$file" ]; then
-    ts_reply "$(cat "$file")"
+# Reads the record; fails unless it holds the task's result.
+finished() {
+    result=
+    [ -f "$file" ] && [ ! -L "$file" ] && result=$(cat "$file") || return 1
+    case $result in ''|*'"state":"running"'*) return 1;; esac
+}
+if finished; then ts_reply "$result"; exit $?; fi
+# A task holds the operation lock until it has written its result. A record
+# that is missing, or still says "running" while the lock is free, belongs to a
+# process that ended without one.
+if ts_lock; then
+    trap 'ts_unlock' EXIT
+    # The writer may have finished between the first read and the lock.
+    if finished; then
+        ts_unlock
+        ts_reply "$result"
+        exit $?
+    fi
+    operation_busy=false
+    ts_unlock
+elif [ -n "$result" ]; then
+    ts_reply "$result"
+    exit $?
 else
     operation_busy=true
-    if ts_lock; then
-        trap 'ts_unlock' EXIT
-        # A writer may have published the job between lookup and lock. Read it
-        # again before reporting that no operation owns the missing record.
-        if [ -f "$file" ] && [ ! -L "$file" ]; then
-            result=$(cat "$file") || exit 1
-            ts_unlock
-            ts_reply "$result"
-            exit $?
-        fi
-        operation_busy=false
-        ts_unlock
-    fi
-    ts_reply "{\"schema\":1,\"id\":\"$job\",\"state\":\"unknown\",\"phase\":\"unknown\",\"operation_busy\":$operation_busy,\"message\":\"未找到任务记录，请刷新状态确认操作结果\"}"
 fi
+ts_reply "{\"schema\":1,\"id\":\"$job\",\"state\":\"unknown\",\"phase\":\"unknown\",\"operation_busy\":$operation_busy,\"message\":\"未找到任务记录，请刷新状态确认操作结果\"}"

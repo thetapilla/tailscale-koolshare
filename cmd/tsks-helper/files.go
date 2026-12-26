@@ -91,10 +91,11 @@ func logStream(input io.Reader, path string, limit int64) error {
 			continue
 		}
 		if len(line) > 0 || oversized {
-			if oversized {
-				line = []byte("[oversized log entry omitted]\n")
-			}
+			// Redaction can make a line longer, so its result counts as well.
 			clean := []byte(redact(string(line)))
+			if oversized || len(clean) > 65536 {
+				clean = []byte("[oversized log entry omitted]\n")
+			}
 			if st, se := os.Stat(path); se == nil && st.Size()+int64(len(clean)) > limit {
 				_ = os.Remove(path + ".1")
 				if se = os.Rename(path, path+".1"); se != nil {

@@ -14,8 +14,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,15 +54,19 @@ with (root/'calls.jsonl').open('a') as f:f.write(json.dumps([name,args])+'\n')
 if name=='nvram':print(read('nvram.json',{}).get(args[1],''))
 elif name=='uname':print(read('machine.json','armv7l') if args==['-m'] else read('kernel.json','4.19.183'))
 elif name=='df':print('Filesystem 1024-blocks Used Available Capacity Mounted\nfixture 1048576 0 '+str(read('space.json',1048576))+' 0% /')
+elif name=='sync':pass
 elif name=='mv':
     import subprocess
     if (root/'fail-move').exists() and args[-1].endswith('/res/tailscale3.js'):
         (root/'fail-move').unlink();sys.exit(1)
+    if (root/'fail-identity-move').exists() and args[-1].endswith('/tailscaled.state'):sys.exit(1)
     sys.exit(subprocess.run(['/bin/mv',*args]).returncode)
 elif name=='dbus':
     data=read('config.json',{})
     if args[0]=='get':
         if (root/'fail-dbus-get').exists() and (root/'fail-dbus-get').read_text()==args[1]:sys.exit(1)
+        if (root/'fail-dbus-get-late').exists() and (root/'fail-dbus-get-late').read_text()==args[1]:
+            if any(Path(os.environ['TSKS_ROOT']).glob('.tailscale-install.*/state.*')):sys.exit(1)
         print(data.get(args[1],''))
     elif args[0]=='set':
         key,value=args[1].split('=',1)
@@ -154,9 +156,6 @@ ts_stop() { printf '%s\n' stop >>"$MOCK_ROOT/lifecycle"; }
 ts_lan_rules_clear() { :; }
 ts_start() {
  printf 'start version=%s\n' "$(dbus get tailscale_version)" >>"$MOCK_ROOT/lifecycle"
- if [ -f "$MOCK_ROOT/migrate-connector" ] && [ -z "$(dbus get tailscale_app_connector)" ]; then
-   dbus set tailscale_app_connector=1
- fi
  if [ -f "$MOCK_ROOT/fail-start" ]; then
    rm -f "$MOCK_ROOT/fail-start"
    printf damaged >"$STATE"
@@ -214,7 +213,7 @@ class InstallTests(unittest.TestCase):
         command = self.mock / 'mock-command'
         command.write_text(MOCK.replace('#!/usr/bin/env python3', '#!' + sys.executable + ' -S'))
         command.chmod(0o755)
-        for name in ('dbus', 'nvram', 'uname', 'flock', 'df', 'mv'):
+        for name in ('dbus', 'nvram', 'uname', 'flock', 'df', 'mv', 'sync'):
             (self.mock / name).symlink_to(command)
         (self.mock / 'openssl').symlink_to(os.environ.get('TSKS_TEST_OPENSSL') or command)
         manifest = {'valid': True}; versions = {}
@@ -256,13 +255,22 @@ class InstallTests(unittest.TestCase):
                 lines.append(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.relative_to(self.pkg).as_posix() + '\n')
         (self.pkg / 'manifest.sha256').write_text(''.join(lines))
 
-    def install(self, success=True):
+    # Runs the installer with the process ID of a run that a power loss cut
+    # short while it copied files, and with what that run left in its stage.
+    AFTER_POWER_LOSS = '''d=$1/.tailscale-install.$$; mkdir -p "$d/core" "$d/dbus" "$d/backup/webs"
+for f in core/tailscale.combined core/descriptor.json dbus/tailscale_port backup/webs/Module_tailscaleks.asp files; do echo stale >"$d/$f"; done
+exec "$2" "$3"'''
+
+    def install(self, success=True, after_power_loss=False):
         # The real host scans the entire installer before executing it. Keep
         # the literal grep semantics so comments are covered as on the router.
         gate = 'a=$(grep "detect_package" "$1"); b=$(grep "ks_tar_install" "$1"); [ -z "$a" ] && [ -z "$b" ]'
         result = subprocess.run([SHELL, '-c', gate, 'host-preflight', str(self.pkg / 'install.sh')], env=self.env, text=True, capture_output=True, timeout=5)
         if result.returncode == 0:
-            result = subprocess.run([SHELL, str(self.pkg / 'install.sh')], env=self.env, text=True, capture_output=True, timeout=30)
+            command = [SHELL, str(self.pkg / 'install.sh')]
+            if after_power_loss:
+                command = [SHELL, '-c', self.AFTER_POWER_LOSS, 'earlier-run', str(self.ks), *command]
+            result = subprocess.run(command, env=self.env, text=True, capture_output=True, timeout=30)
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
@@ -283,36 +291,170 @@ class InstallTests(unittest.TestCase):
         values = [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
         return [args for tool, args in values if tool == name]
 
-    def legacy(self):
-        (self.ks / 'bin').mkdir(exist_ok=True)
-        core = binary('arm', b'legacy')
-        (self.ks / 'bin/tailscale.combined').write_bytes(core)
-        (self.ks / 'bin/tailscale.combined').chmod(0o755)
-        for name in ('tailscale', 'tailscaled'):
-            (self.ks / 'bin' / name).symlink_to('tailscale.combined')
-        versions = self.read('versions.json'); versions[hashlib.sha256(core).hexdigest()] = '1.90.2'; self.write('versions.json', versions)
-        (self.ks / 'configs/tailscale').mkdir(parents=True)
-        (self.ks / 'configs/tailscale/tailscaled.state').write_text('preserved-identity')
-        (self.ks / 'scripts').mkdir()
-        (self.ks / 'scripts/tailscale_config').write_text('never execute old opaque control file')
-        (self.ks / 'init.d').mkdir()
+    def installed(self, name='1.90.2-r1-arm', **fields):
+        """A stopped installation as 3.6.0 leaves it, with one core as both pointers' target."""
+        arch = name.rsplit('-', 1)[1]
+        core = self.installed_core(name, arch)
+        if fields:
+            file = self.ks / 'tailscale/cores' / name / 'descriptor.json'
+            file.write_text(json.dumps(dict(json.loads(file.read_text()), **fields)))
+        for pointer in ('current', 'previous'):
+            (self.ks / 'tailscale' / pointer).symlink_to('cores/' + name)
+        for folder in ('bin', 'scripts', 'init.d', 'webs', 'configs/tailscale'):
+            (self.ks / folder).mkdir(parents=True)
+        for entry in ('tailscale', 'tailscaled'):
+            (self.ks / 'bin' / entry).symlink_to('../tailscale/current/' + entry)
+        (self.ks / 'bin/tsks-helper').write_text('old helper')
+        for script in ('tailscale_config', 'tailscale_tsnets', 'uninstall_tailscaleks.sh'):
+            (self.ks / 'scripts' / script).write_text('old ' + script)
+        (self.ks / 'webs/Module_tailscaleks.asp').write_text('old page')
         (self.ks / 'init.d/S96tailscale.sh').write_text(OLD_INIT)
         (self.ks / 'init.d/S96tailscale.sh').chmod(0o755)
-        self.write('config.json', {'tailscale_version': '2.0.0', 'tailscale_enable': '0', 'tailscale_accept_routes': '0'})
+        (self.ks / 'configs/tailscale/tailscaled.state').write_text('preserved-identity')
+        self.write('config.json', {'tailscale_version': '3.6.0', 'tailscale_enable': '0', 'tailscale_accept_routes': '0'})
         return core
 
-    def current(self):
-        core = self.legacy()
-        target = self.ks / 'tailscale/cores/1.90.2-r1-arm'
-        target.mkdir(parents=True)
-        (target / 'tailscale.combined').write_bytes(core)
-        (target / 'tailscale.combined').chmod(0o755)
-        (target / 'descriptor.json').write_text(json.dumps(descriptor(core, 'arm', '1.90.2')))
+    def tree(self):
+        """Every path under the software center, with its bytes, mode or link target."""
+        return {path.relative_to(self.ks).as_posix(): os.readlink(path) if path.is_symlink() else
+                (path.stat().st_mode & 0o777, path.read_bytes() if path.is_file() else None)
+                for path in self.ks.rglob('*')}
+
+    MARKETPLACE = {'softcenter_module_tailscale_' + key: value for key, value in (
+        ('version', '2.0.21'), ('install', '1'), ('name', 'tailscale'), ('title', 'Tailscale'), ('md5', 'a' * 32))}
+
+    def marketplace(self, enabled):
+        """The marketplace plugin, as versions up to 3.3.0 of this one also registered."""
+        for rel in ('bin', 'scripts', 'init.d', 'webs', 'configs/tailscale'):
+            (self.ks / rel).mkdir(parents=True)
+        (self.ks / 'bin/tailscale.combined').write_bytes(binary('arm', b'marketplace'))
         for name in ('tailscale', 'tailscaled'):
-            (target / name).symlink_to('tailscale.combined')
-        (self.ks / 'tailscale/current').symlink_to('cores/1.90.2-r1-arm')
-        (self.ks / 'tailscale/previous').symlink_to('cores/1.90.2-r1-arm')
-        return core
+            (self.ks / 'bin' / name).symlink_to('tailscale.combined')
+        for rel in ('scripts/tailscale_config', 'scripts/uninstall_tailscale.sh', 'webs/Module_tailscale.asp', 'init.d/S96tailscale.sh'):
+            (self.ks / rel).write_text('marketplace ' + rel)
+        (self.ks / 'configs/tailscale/tailscaled.state').write_text('marketplace-identity')
+        self.write('config.json', dict(self.MARKETPLACE, tailscale_version='2.0.21', tailscale_enable=enabled, tailscale_custom_routes='1'))
+
+    def test_the_marketplace_plugin_must_be_uninstalled_first_and_is_not_touched(self):
+        for enabled in ('0', '1'):
+            with self.subTest(enabled=enabled):
+                shutil.rmtree(self.ks); self.ks.mkdir()
+                self.marketplace(enabled)
+                config, tree = self.read('config.json'), self.tree()
+                daemon = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+                try:
+                    folder = self.base / 'proc' / str(daemon.pid); folder.mkdir()
+                    argv = [str(self.ks / 'bin/tailscaled'), '--state=' + str(self.ks / 'configs/tailscale/tailscaled.state')]
+                    (folder / 'cmdline').write_bytes(b'\0'.join(part.encode() for part in argv) + b'\0')
+                    result = self.install(False)
+                    self.assertIsNone(daemon.poll())
+                finally:
+                    daemon.terminate(); daemon.wait(timeout=5)
+                self.assertEqual(result.returncode, 1)
+                for part in ('检测到插件市场的 Tailscale 插件，或本插件 3.3.0 及更早的版本', '再到软件中心卸载', '设备身份会保留', '没有做任何改动'):
+                    self.assertIn(part, result.stderr)
+                self.assertEqual(self.read('config.json'), config)
+                self.assertEqual(self.tree(), tree)
+                # Nothing from the package ran, and nothing was stopped.
+                self.assertEqual(self.calls('tsks-helper'), [])
+                self.assertFalse((self.mock / 'lifecycle').exists())
+
+    def test_the_marketplace_plugin_installed_over_this_one_is_refused_and_keeps_both_registrations(self):
+        self.installed(); self.registered()
+        self.write('config.json', dict(self.read('config.json'), **self.MARKETPLACE))
+        before, tree = self.read('config.json'), self.tree()
+        result = self.install(False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('检测到插件市场的 Tailscale 插件', result.stderr)
+        self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.6.0'))
+        self.assertEqual(self.tree(), tree)
+
+    def test_an_unreadable_registration_stops_the_installation(self):
+        (self.mock / 'fail-dbus-get').write_text('softcenter_module_tailscale_install')
+        result = self.install(False)
+        self.assertIn('无法读取软件中心的登记，没有做任何改动', result.stderr)
+        self.assertEqual(self.calls('tsks-helper'), [])
+
+    def test_an_unreadable_registration_of_this_plugin_counts_as_registered(self):
+        # Taken for a fresh installation, a failure would let the software
+        # center drop the plugin from its list.
+        self.installed(); self.registered()
+        (self.mock / 'fail-dbus-get').write_text('softcenter_module_tailscaleks_install')
+        (self.mock / 'fail-dbus-set').write_text('softcenter_module_tailscaleks_link')
+        self.assertEqual(self.install(False).returncode, 2)
+        self.assertEqual(self.read('config.json')['softcenter_module_tailscaleks_version'], '3.6.0')
+
+    def test_a_setting_that_turns_unreadable_is_not_replaced_by_its_default(self):
+        self.installed(); self.registered()
+        for key, value in (('tailscale_app_connector', '1'), ('tailscale_enable', '1'), ('tailscale_port', '30000')):
+            with self.subTest(key=key):
+                self.write('config.json', dict(self.read('config.json'), **{key: value}))
+                (self.mock / 'fail-dbus-get-late').write_text(key)
+                self.install()
+                self.assertEqual(self.read('config.json')[key], value)
+
+    def test_a_stage_from_an_interrupted_run_is_neither_reused_nor_left_behind(self):
+        self.installed(); self.registered()
+        files = lambda: {name: value for name, value in self.tree().items() if isinstance(value, str) or value[1] is not None}
+        config, before = self.read('config.json'), files()
+        # The last registration fails: everything is put back, and only that.
+        (self.mock / 'fail-dbus-set').write_text('softcenter_module_tailscaleks_link')
+        self.assertIn('无法注册插件', self.install(False, after_power_loss=True).stderr)
+        self.assertEqual(files(), before)
+        self.assertEqual({key: value for key, value in self.read('config.json').items() if key != 'softcenter_module_tailscaleks_version'}, config)
+        (self.mock / 'fail-dbus-set').unlink()
+        self.install(after_power_loss=True)
+        core = self.ks / 'tailscale/cores/1.90.2-r1-arm'
+        self.assertEqual(sorted(path.name for path in core.iterdir()), ['descriptor.json', 'tailscale', 'tailscale.combined', 'tailscaled'])
+        self.assertFalse(list(self.ks.glob('.tailscale-install.*')))
+
+    def test_the_identity_is_put_back_whole_or_stays_in_the_backup(self):
+        self.installed(); (self.mock / 'fail-start').touch(); (self.mock / 'fail-identity-move').touch()
+        self.assertIn('安装备份保留于', self.install(False).stderr)
+        folder = self.ks / 'configs/tailscale'
+        # What the failed version left is untouched, not half overwritten.
+        self.assertEqual({path.name: path.read_text() for path in folder.iterdir()}, {'tailscaled.state': 'damaged'})
+        self.assertEqual([path.read_text() for path in self.ks.glob('.tailscale-install.*/state')], ['preserved-identity'])
+
+    def test_the_identity_is_on_the_disk_before_it_replaces_the_old_one(self):
+        # A rename can reach the disk before the content it names: after a
+        # power loss the identity would be empty.
+        self.installed(); (self.mock / 'fail-start').touch()
+        self.install(False)
+        calls = [json.loads(line) for line in (self.mock / 'calls.jsonl').read_text().splitlines()]
+        steps = [name for name, args in calls if name == 'sync' or (name == 'mv' and args[-1].endswith('/tailscaled.state'))]
+        self.assertEqual(steps, ['sync', 'mv', 'sync'])
+
+    def test_the_core_pointer_is_never_missing_while_a_failure_is_undone(self):
+        # Without it the next installation takes the cores for abandoned ones
+        # and deletes them.
+        core = self.installed(); (self.mock / 'fail-start').touch()
+        self.install(False)
+        pointer = self.ks / 'tailscale/current'
+        self.assertEqual(pointer.readlink().as_posix(), 'cores/1.90.2-r1-arm')
+        links = [args for args in self.calls('tsks-helper') if args[0] == 'atomic-link' and args[2] == str(pointer)]
+        self.assertEqual([args[1] for args in links], ['cores/1.90.2-r1-arm'] * 2)
+
+    def test_a_backup_kept_after_a_failed_restore_is_never_deleted(self):
+        self.installed(); self.registered()
+        kept = self.ks / '.tailscale-install.77'; kept.mkdir()
+        (kept / 'state.present').touch(); (kept / 'state').write_text('the only copy')
+        # Cut short between the copy of the identity and its mark, or not the
+        # installer's at all.
+        early = self.ks / '.tailscale-install.78'; early.mkdir()
+        (early / 'state').write_text('a copy')
+        own = [self.ks / name for name in ('.tailscale-install.backup', '.tailscale-install.2026-12-old')]
+        for path in own:
+            path.mkdir()
+            (path / 'notes').write_text('mine')
+        gone = [self.ks / name for name in ('.tailscale-install.79', '.tailscale-install.79.1')]
+        for path in gone:
+            path.mkdir()
+        self.install()
+        self.assertEqual((kept / 'state').read_text(), 'the only copy')
+        self.assertEqual((early / 'state').read_text(), 'a copy')
+        self.assertEqual([(path / 'notes').read_text() for path in own], ['mine'] * 2)
+        self.assertFalse([path for path in gone if path.exists()])
 
     def test_fresh_install_selects_only_local_arch_and_registers_after_start(self):
         self.install()
@@ -326,23 +468,12 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.read('config.json')['tailscale_custom_routes_enable'], '0')
         self.assertEqual(self.read('config.json')['tailscale_accept_routes_lan'], '1')
         self.assertEqual(self.read('config.json')['tailscale_app_connector_periodic'], '0')
+        self.assertEqual(self.read('config.json')['tailscale_app_connector'], '0')
         self.assertNotIn('tailscale_custom_routes', self.read('config.json'))
-        self.assertNotIn('tailscale_app_connector', self.read('config.json'))
         self.assertIn('start version=\n', (self.mock / 'lifecycle').read_text())
         self.assertFalse(list(self.ks.glob('.tailscale-install.*')))
 
     NEW_FILES = ('webs/Module_tailscaleks.asp', 'res/icon-tailscaleks.png', 'scripts/uninstall_tailscaleks.sh')
-    FORMER_FILES = ('webs/Module_tailscale.asp', 'res/icon-tailscale.png', 'scripts/uninstall_tailscale.sh')
-    FORMER_KEYS = {'softcenter_module_tailscale_' + key: value for key, value in (
-        ('version', '2.0.0'), ('install', '1'), ('name', 'tailscale'), ('title', 'Tailscale'),
-        ('description', 'marketplace plugin'), ('link', 'https://example.invalid/marketplace'), ('md5', 'a' * 32))}
-
-    def former_identity(self):
-        """Registration and files left by the marketplace plugin or by 3.3.0 and older."""
-        self.write('config.json', dict(self.read('config.json'), **self.FORMER_KEYS))
-        for rel in self.FORMER_FILES:
-            (self.ks / rel).parent.mkdir(parents=True, exist_ok=True)
-            (self.ks / rel).write_text('former ' + rel)
 
     def registration(self):
         return {key: value for key, value in self.read('config.json').items() if key.startswith('softcenter_module_')}
@@ -363,38 +494,6 @@ class InstallTests(unittest.TestCase):
         for rel in self.NEW_FILES:
             self.assertTrue((self.ks / rel).is_file(), rel)
         self.assertIn("'Module_tailscaleks.asp'", (self.ks / 'webs/Module_tailscaleks.asp').read_text())
-
-    def test_upgrade_retires_the_former_software_center_identity(self):
-        self.legacy(); self.former_identity(); self.install()
-        self.assertEqual(sorted(self.registration()), sorted(
-            'softcenter_module_tailscaleks_' + key for key in ('version', 'install', 'name', 'title', 'description', 'author', 'link')))
-        for rel in self.FORMER_FILES:
-            self.assertFalse((self.ks / rel).exists(), rel)
-        for rel in self.NEW_FILES:
-            self.assertTrue((self.ks / rel).is_file(), rel)
-        # Settings and the connection identity keep their names and values.
-        self.assertEqual(self.read('config.json')['tailscale_accept_routes'], '0')
-        self.assertEqual((self.ks / 'configs/tailscale/tailscaled.state').read_text(), 'preserved-identity')
-
-    def test_failed_upgrade_restores_the_former_identity_exactly(self):
-        self.legacy(); self.former_identity(); before = self.read('config.json')
-        (self.mock / 'fail-start').touch(); self.install(False)
-        self.assertEqual(self.read('config.json'), before)
-        for rel in self.FORMER_FILES:
-            self.assertEqual((self.ks / rel).read_text(), 'former ' + rel)
-        for rel in self.NEW_FILES:
-            self.assertFalse((self.ks / rel).exists(), rel)
-
-    def test_failed_registration_restores_the_former_identity_exactly(self):
-        # Fail after every new key, the link included, has been registered.
-        self.legacy(); self.former_identity(); before = self.read('config.json')
-        (self.mock / 'fail-dbus-remove').write_text('softcenter_module_tailscale_version')
-        self.install(False)
-        self.assertEqual(self.read('config.json'), before)
-        for rel in self.FORMER_FILES:
-            self.assertEqual((self.ks / rel).read_text(), 'former ' + rel)
-        for rel in self.NEW_FILES:
-            self.assertFalse((self.ks / rel).exists(), rel)
 
     def test_universal_and_hnd_install_without_optional_firmware_commands(self):
         for name in ('od', 'timeout', 'command', 'sha256sum'):
@@ -482,38 +581,45 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.mock / 'lifecycle').exists())
 
     def test_bad_signature_fails_without_mutating_existing_install(self):
-        old = self.legacy()
+        self.installed(); before, tree = self.read('config.json'), self.tree()
         signed = json.loads((self.pkg / 'release.json').read_text()); signed['valid'] = False
         (self.pkg / 'release.json').write_text(json.dumps(signed)); self.checksums()
         result = self.install(False)
         self.assertIn('核心签名校验失败', result.stderr)
-        self.assertEqual((self.ks / 'bin/tailscale.combined').read_bytes(), old)
-        self.assertEqual(self.read('config.json')['tailscale_version'], '2.0.0')
+        self.assertEqual(self.read('config.json'), before)
+        self.assertEqual(self.tree(), tree)
         self.assertFalse((self.mock / 'lifecycle').exists())
 
-    def test_legacy_upgrade_preserves_actual_core_preferences_and_identity(self):
-        old = self.legacy(); self.install()
+    def test_a_core_taken_over_from_the_marketplace_plugin_earlier_is_kept(self):
+        # Versions before 3.7.0 took it over; its build is "legacy".
+        old = self.installed('1.90.2-legacy-arm', origin='legacy', build='legacy'); self.install()
         target = self.ks / 'tailscale/current'
         self.assertEqual(target.readlink().as_posix(), 'cores/1.90.2-legacy-arm')
         self.assertEqual((target / 'tailscale.combined').read_bytes(), old)
-        self.assertEqual(json.loads((target / 'descriptor.json').read_text())['origin'], 'legacy')
+        self.assertEqual(json.loads((target / 'descriptor.json').read_text())['build'], 'legacy')
+
+    def test_upgrade_replaces_the_plugin_and_removes_the_script_it_no_longer_has(self):
+        self.installed(); self.install()
+        shipped = {path.name for path in (ROOT / 'plugin/scripts').iterdir()}
+        self.assertEqual({path.name for path in (self.ks / 'scripts').iterdir()}, shipped | {'uninstall_tailscaleks.sh'})
+        self.assertNotIn('tailscale_tsnets', shipped)
+        self.assertNotEqual((self.ks / 'webs/Module_tailscaleks.asp').read_text(), 'old page')
         self.assertEqual((self.ks / 'configs/tailscale/tailscaled.state').read_text(), 'preserved-identity')
         self.assertEqual(self.read('config.json')['tailscale_accept_routes'], '0')
-        self.assertFalse((self.ks / 'bin/tailscale.combined').exists())
-        self.assertIn('start version=2.0.0', (self.mock / 'lifecycle').read_text())
+        self.assertIn('start version=3.6.0', (self.mock / 'lifecycle').read_text())
 
     def test_upgrade_initializes_dns_and_custom_route_defaults(self):
-        self.current(); self.install()
+        self.installed(); self.install()
         config = self.read('config.json')
         self.assertEqual(config['tailscale_accept_dns'], '0')
         self.assertEqual(config['tailscale_custom_routes_enable'], '0')
         self.assertEqual(config['tailscale_accept_routes_lan'], '1')
         self.assertEqual(config['tailscale_app_connector_periodic'], '0')
+        self.assertEqual(config['tailscale_app_connector'], '0')
         self.assertNotIn('tailscale_custom_routes', config)
-        self.assertNotIn('tailscale_app_connector', config)
 
     def test_upgrade_retains_existing_dns_and_custom_routes(self):
-        self.current()
+        self.installed()
         custom = {'tailscale_app_connector': '1', 'tailscale_accept_dns': '1', 'tailscale_custom_routes_enable': '1',
                   'tailscale_custom_routes': '119.188.240.179/32,2001:db8::/64',
                   'tailscale_accept_routes_lan': '0', 'tailscale_app_connector_periodic': '1'}
@@ -523,7 +629,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual({key: config[key] for key in custom}, custom)
 
     def test_failed_upgrade_preserves_new_keys_and_untrusted_route_bytes(self):
-        self.current()
+        self.installed()
         original = dict(self.read('config.json'), tailscale_app_connector='1', tailscale_accept_dns='1', tailscale_custom_routes_enable='1',
                         tailscale_custom_routes='bad\ntailscale_enable=1\n$(touch /tmp/never-run)\n')
         self.write('config.json', original)
@@ -531,36 +637,22 @@ class InstallTests(unittest.TestCase):
         self.install(False)
         self.assertEqual(self.read('config.json'), original)
 
-    def test_failed_upgrade_rolls_back_connector_migrated_during_start(self):
-        self.current()
-        original = self.read('config.json')
-        self.assertNotIn('tailscale_app_connector', original)
-        (self.mock / 'migrate-connector').touch()
-        (self.mock / 'fail-start').touch()
-        self.install(False)
-        self.assertEqual(self.read('config.json'), original)
-
     def test_current_core_and_previous_link_are_retained_on_plugin_upgrade(self):
-        old = self.current(); self.install()
+        old = self.installed(); self.install()
         self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.90.2-r1-arm')
         self.assertEqual((self.ks / 'tailscale/previous').readlink().as_posix(), 'cores/1.90.2-r1-arm')
         self.assertEqual((self.ks / 'tailscale/current/tailscale.combined').read_bytes(), old)
         self.assertFalse((self.ks / 'tailscale/cores/1.102.4-r1-arm').exists())
 
     def test_start_failure_rolls_back_files_dbus_state_and_core_links(self):
-        old = self.legacy(); before = self.read('config.json')
+        self.installed(); before, tree = self.read('config.json'), self.tree()
         (self.mock / 'fail-start').touch(); self.install(False)
-        self.assertEqual((self.ks / 'bin/tailscale.combined').read_bytes(), old)
-        self.assertEqual((self.ks / 'bin/tailscaled').readlink().as_posix(), 'tailscale.combined')
-        self.assertEqual((self.ks / 'scripts/tailscale_config').read_text(), 'never execute old opaque control file')
-        self.assertEqual((self.ks / 'configs/tailscale/tailscaled.state').read_text(), 'preserved-identity')
+        # The retired script, the defaults and the identity included.
+        self.assertEqual({path: value for path, value in self.tree().items() if path != 'res'}, tree)
         self.assertEqual(self.read('config.json'), before)
-        self.assertFalse((self.ks / 'tailscale/current').exists())
-        self.assertFalse((self.ks / 'res/tailscale3.js').exists())
-        self.assertFalse(list(self.ks.glob('.tailscale-install.*')))
 
     def test_enabled_upgrade_failure_starts_the_restored_release_through_its_boot_entry(self):
-        self.current()
+        self.installed()
         original = dict(self.read('config.json'), tailscale_enable='1')
         self.write('config.json', original)
         state = self.ks / 'configs/tailscale/tailscaled.state'
@@ -575,15 +667,15 @@ class InstallTests(unittest.TestCase):
         # The restored release takes the lifecycle lock itself.
         self.assertEqual(calls[-1], 'restored S96tailscale.sh start lock=free')
         self.assertEqual((self.ks / 'init.d/S96tailscale.sh').read_text(), OLD_INIT)
-        self.assertEqual((self.ks / 'scripts/tailscale_config').read_text(), 'never execute old opaque control file')
+        self.assertEqual((self.ks / 'scripts/tailscale_config').read_text(), 'old tailscale_config')
         self.assertFalse(list(self.ks.glob('.tailscale-install.*')))
 
     def test_a_disabled_restored_release_is_not_started(self):
-        self.current(); (self.mock / 'fail-start').touch(); self.install(False)
+        self.installed(); (self.mock / 'fail-start').touch(); self.install(False)
         self.assertNotIn('restored', (self.mock / 'lifecycle').read_text())
 
     def test_a_restored_release_that_fails_to_start_is_reported(self):
-        self.current()
+        self.installed()
         self.write('config.json', dict(self.read('config.json'), tailscale_enable='1'))
         (self.mock / 'fail-start').touch(); (self.mock / 'fail-restored-start').touch()
         result = self.install(False)
@@ -599,13 +691,12 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.calls('tsks-helper'), [['check-tree', str(self.pkg)]])
 
     def test_pending_core_transaction_blocks_install_before_copies(self):
-        old = self.legacy(); before = self.read('config.json')
-        journal = self.ks / 'tailscale/update.txn'; journal.parent.mkdir()
+        self.installed(); before = self.read('config.json')
+        journal = self.ks / 'tailscale/update.txn'
         journal.write_text('{"phase":"switching","old":"cores/old"}')
         result = self.install(False)
         self.assertIn('recovery_required', result.stderr)
         self.assertEqual(journal.read_text(), '{"phase":"switching","old":"cores/old"}')
-        self.assertEqual((self.ks / 'bin/tailscale.combined').read_bytes(), old)
         self.assertEqual(self.read('config.json'), before)
         self.assertEqual(self.calls('tsks-helper'), [['check-tree', str(self.pkg)]])
         self.assertEqual(self.calls('mv'), [])
@@ -623,39 +714,10 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.mock / 'lifecycle').exists())
 
     def test_partial_file_replacement_failure_restores_original_install(self):
-        old = self.legacy(); before = self.read('config.json')
+        self.installed(); before, tree = self.read('config.json'), self.tree()
         (self.mock / 'fail-move').touch(); self.install(False)
-        self.assertEqual((self.ks / 'bin/tailscale.combined').read_bytes(), old)
-        self.assertEqual((self.ks / 'scripts/tailscale_config').read_text(), 'never execute old opaque control file')
+        self.assertEqual({path: value for path, value in self.tree().items() if path != 'res'}, tree)
         self.assertEqual(self.read('config.json'), before)
-        self.assertFalse((self.ks / 'res/tailscale3.js').exists())
-        self.assertFalse(list(self.ks.glob('.tailscale-install.*')))
-
-    def test_single_dash_legacy_argv_stops_only_the_matching_state_process(self):
-        self.legacy()
-        wanted = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-        unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-        waiter = threading.Thread(target=wanted.wait, daemon=True); waiter.start()
-        try:
-            for proc, state in ((wanted, self.ks / 'configs/tailscale/tailscaled.state'), (unrelated, self.base / 'other.state')):
-                folder = self.base / 'proc' / str(proc.pid); folder.mkdir(parents=True)
-                argv = [str(self.ks / 'bin/tailscaled'), '-state', str(state), '-socket', str(self.base / 'old.sock')]
-                (folder / 'cmdline').write_bytes(b'\0'.join(part.encode() for part in argv) + b'\0')
-            self.install()
-            waiter.join(2)
-            self.assertIsNotNone(wanted.poll())
-            self.assertIsNone(unrelated.poll())
-        finally:
-            for proc in (wanted, unrelated):
-                if proc.poll() is None: proc.terminate()
-            unrelated.wait(timeout=5); waiter.join(5)
-
-    def test_failed_legacy_upgrade_starts_the_marketplace_plugin_through_its_boot_entry(self):
-        self.legacy()
-        config = self.read('config.json'); config['tailscale_enable'] = '1'; self.write('config.json', config)
-        (self.mock / 'fail-start').touch(); self.install(False)
-        self.assertEqual((self.mock / 'lifecycle').read_text().splitlines()[-1], 'restored S96tailscale.sh start lock=free')
-        self.assertEqual(self.read('config.json'), config)
 
     def test_failed_fresh_start_preserves_newly_generated_identity(self):
         (self.mock / 'fail-start').touch(); self.install(False)
@@ -689,7 +751,7 @@ class InstallTests(unittest.TestCase):
     def registered(self):
         # An installed plugin. The software center deleted the version
         # registration before it ran the installer.
-        keys = {'softcenter_module_tailscaleks_install': '1', 'softcenter_module_tailscaleks_name': 'tailscaleks', 'tailscale_version': '3.5.0'}
+        keys = {'softcenter_module_tailscaleks_install': '1', 'softcenter_module_tailscaleks_name': 'tailscaleks', 'tailscale_version': '3.6.0'}
         self.write('config.json', dict(self.read('config.json'), **keys))
 
     def test_hnd64_package_installs_the_64_bit_core_on_a_64_bit_kernel(self):
@@ -737,9 +799,7 @@ class InstallTests(unittest.TestCase):
 
     def switch_fixture(self):
         """A stopped 32-bit installation with a rollback core and an update offer."""
-        self.current()
-        # This plugin keeps no core in the marketplace plugin's location.
-        (self.ks / 'bin/tailscale.combined').unlink()
+        self.installed()
         self.installed_core('1.80.0-r1-arm', 'arm', b'older')
         (self.ks / 'tailscale/previous').unlink(); (self.ks / 'tailscale/previous').symlink_to('cores/1.80.0-r1-arm')
         (self.ks / 'tailscale/cores/.candidate-77').mkdir()
@@ -748,7 +808,7 @@ class InstallTests(unittest.TestCase):
         self.write('machine.json', 'aarch64'); self.hnd64_package()
 
     def test_switching_is_refused_while_the_plugin_runs(self):
-        for condition in ('enabled', 'daemon', 'marketplace'):
+        for condition in ('enabled', 'daemon'):
             with self.subTest(condition=condition):
                 shutil.rmtree(self.ks); self.ks.mkdir(); shutil.rmtree(self.base / 'proc'); (self.base / 'proc').mkdir()
                 (self.base / 'proc/meminfo').write_text('MemAvailable: 131072 kB\n')
@@ -757,12 +817,8 @@ class InstallTests(unittest.TestCase):
                 self.switch_fixture(); self.registered()
                 if condition == 'enabled':
                     self.write('config.json', dict(self.read('config.json'), tailscale_enable='1'))
-                elif condition == 'daemon':
-                    (self.mock / 'daemon-alive').touch()
                 else:
-                    folder = self.base / 'proc/4321'; folder.mkdir()
-                    argv = [str(self.ks / 'bin/tailscaled'), '--state=' + str(self.ks / 'configs/tailscale/tailscaled.state')]
-                    (folder / 'cmdline').write_bytes(b'\0'.join(part.encode() for part in argv) + b'\0')
+                    (self.mock / 'daemon-alive').touch()
                 before = self.read('config.json')
                 result = self.install(False)
                 self.assertEqual(result.returncode, 2)
@@ -774,7 +830,7 @@ class InstallTests(unittest.TestCase):
                 self.assertTrue((self.ks / 'tailscale/available.json').exists())
                 self.assertFalse((self.mock / 'lifecycle').exists())
                 # The registration stays, with the version put back.
-                self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.5.0'))
+                self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.6.0'))
 
     def pkg_restore(self):
         """Put the universal package back for a new subtest."""
@@ -825,14 +881,6 @@ class InstallTests(unittest.TestCase):
         self.assertEqual([p.name for p in (self.ks / 'tailscale/cores').iterdir()], ['1.102.4-r1-arm'])
         self.assertIn('已删除 1 个 64 位核心，改用安装包附带的 32 位核心', result.stdout)
 
-    def test_switching_from_the_marketplace_32_bit_core(self):
-        self.legacy(); self.write('machine.json', 'aarch64'); self.hnd64_package()
-        result = self.install()
-        self.assertFalse(os.path.lexists(self.ks / 'bin/tailscale.combined'))
-        self.assertEqual((self.ks / 'tailscale/current').readlink().as_posix(), 'cores/1.102.4-r1-arm64')
-        self.assertIn('已删除 1 个 32 位核心', result.stdout)
-        self.assertEqual((self.ks / 'configs/tailscale/tailscaled.state').read_text(), 'preserved-identity')
-
     def test_an_unrunnable_bundled_core_stops_a_switch_before_deleting(self):
         self.switch_fixture()
         self.write('versions.json', {})
@@ -848,10 +896,10 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertFalse(os.path.lexists(self.ks / 'tailscale/current'))
         self.assertEqual(list((self.ks / 'tailscale/cores').iterdir()), [])
-        self.assertEqual((self.ks / 'scripts/tailscale_config').read_text(), 'never execute old opaque control file')
+        self.assertEqual((self.ks / 'scripts/tailscale_config').read_text(), 'old tailscale_config')
         config = self.read('config.json')
         self.assertEqual(config['softcenter_module_tailscaleks_install'], '1')
-        self.assertEqual(config['softcenter_module_tailscaleks_version'], '3.5.0')
+        self.assertEqual(config['softcenter_module_tailscaleks_version'], '3.6.0')
 
     @unittest.skipIf(os.geteuid() == 0, 'root deletes from a read-only directory')
     def test_an_interrupted_deletion_leaves_no_pointer_and_a_new_install_succeeds(self):
@@ -897,7 +945,7 @@ class InstallTests(unittest.TestCase):
         self.assertTrue((target / 'tailscale.combined').is_file())
 
     def test_a_registration_that_cannot_be_put_back_is_reported(self):
-        self.current(); self.registered()
+        self.installed(); self.registered()
         self.write('space.json', 4096)
         (self.mock / 'fail-dbus-set').write_text('softcenter_module_tailscaleks_version')
         result = self.install(False)
@@ -921,18 +969,18 @@ class InstallTests(unittest.TestCase):
 
     def test_failed_upgrades_keep_the_software_center_registration(self):
         # Refused before any change.
-        self.current(); self.registered(); before = self.read('config.json')
+        self.installed(); self.registered(); before = self.read('config.json')
         self.write('space.json', 4096)
         result = self.install(False)
         self.assertEqual(result.returncode, 2)
-        self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.5.0'))
+        self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.6.0'))
         # Restored after a late failure.
         self.write('space.json', 1048576)
         self.write('config.json', before)
         (self.mock / 'fail-start').touch()
         result = self.install(False)
         self.assertEqual(result.returncode, 2)
-        self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.5.0'))
+        self.assertEqual(self.read('config.json'), dict(before, softcenter_module_tailscaleks_version='3.6.0'))
 
     def test_a_failed_fresh_install_leaves_no_registration(self):
         self.write('space.json', 4096)
@@ -945,7 +993,7 @@ class InstallTests(unittest.TestCase):
         self.install()
         self.assertEqual({key: self.read('config.json')[key] for key in defaults}, defaults)
         shutil.rmtree(self.ks); self.ks.mkdir(); self.write('config.json', {})
-        self.current(); self.install()
+        self.installed(); self.install()
         self.assertEqual({key: self.read('config.json')[key] for key in defaults}, defaults)
         chosen = {'tailscale_port': '41641', 'tailscale_proxy_compat': '0', 'tailscale_relay_enable': '1', 'tailscale_relay_port': '30001'}
         self.write('config.json', dict(self.read('config.json'), **chosen))
@@ -969,7 +1017,7 @@ class InstallTests(unittest.TestCase):
                 self.assertIsNone(re.search(rb'\$[A-Za-z_][A-Za-z0-9_]*[\x80-\xff]', line), f'{path.name}:{number}')
 
     def test_uninstall_preserves_identity_preferences_and_unrelated_files(self):
-        self.legacy(); self.install()
+        self.installed(); self.install()
         unrelated = self.ks / 'scripts/tailscale_custom_user_note'; unrelated.write_text('keep')
         self.write('config.json', dict(self.read('config.json'), tailscale_app_connector='1'))
         result = subprocess.run([SHELL, str(self.ks / 'scripts/uninstall_tailscaleks.sh')], env=self.env, text=True, capture_output=True, timeout=20)
@@ -977,16 +1025,19 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((self.ks / 'configs/tailscale/tailscaled.state').read_text(), 'preserved-identity')
         self.assertEqual(self.read('config.json')['tailscale_accept_routes'], '0')
         self.assertNotIn('tailscale_version', self.read('config.json'))
-        self.assertNotIn('tailscale_app_connector', self.read('config.json'))
+        # Installed again, the connector works as before.
+        self.assertEqual(self.read('config.json')['tailscale_app_connector'], '1')
         self.assertTrue(unrelated.exists())
         self.assertFalse((self.ks / 'bin/tsks-helper').exists())
         self.assertFalse((self.ks / 'tailscale/cores').exists())
         self.assertEqual(self.registration(), {})
         for rel in self.NEW_FILES:
             self.assertFalse((self.ks / rel).exists(), rel)
+        # Every script the package ships is gone; only the user's own remains.
+        self.assertEqual([path.name for path in (self.ks / 'scripts').iterdir()], ['tailscale_custom_user_note'])
 
     def test_uninstall_preserves_pending_recovery_and_installed_files(self):
-        self.legacy(); self.install()
+        self.installed(); self.install()
         journal = self.ks / 'tailscale/update.txn'
         journal.write_text('{"phase":"switched"}')
         result = subprocess.run([SHELL, str(self.ks / 'scripts/uninstall_tailscaleks.sh')], env=self.env, text=True, capture_output=True, timeout=20)

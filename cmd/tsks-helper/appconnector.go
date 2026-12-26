@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -40,7 +41,39 @@ type connectorStatus struct {
 	Assigned  []string            `json:"assigned_domains"`
 	Wildcards int                 `json:"wildcards"`
 	Learned   map[string][]string `json:"learned"`
+	Total     int                 `json:"learned_total"`
 	Error     string              `json:"error"`
+}
+
+// maxLearned bounds the learned addresses a status lists. A connector keeps
+// every address it ever learned, and the software center delivers no reply of
+// 128 KiB or more: some thousand addresses would leave the page without any
+// status.
+const maxLearned = 256
+
+// boundLearned counts the learned addresses, each once, leaves at most
+// maxLearned of them in the list, and takes the host routes the core advertises
+// for them out of routes, which would repeat each one twice.
+func (s *connectorStatus) boundLearned(routes *routeStatus) {
+	own := map[string]bool{}
+	listed, room := map[string][]string{}, maxLearned
+	for _, domain := range slices.Sorted(maps.Keys(s.Learned)) {
+		addresses := s.Learned[domain]
+		for _, address := range addresses {
+			own[address] = true
+		}
+		if n := min(len(addresses), room); n > 0 {
+			listed[domain] = addresses[:n]
+			room -= n
+		}
+	}
+	s.Learned, s.Total = listed, len(own)
+	learned := func(route string) bool {
+		p, err := netip.ParsePrefix(route)
+		return err == nil && p.IsSingleIP() && own[p.Addr().String()]
+	}
+	routes.Advertised = slices.DeleteFunc(routes.Advertised, learned)
+	routes.Primary = slices.DeleteFunc(routes.Primary, learned)
 }
 
 func emptyConnectorStatus() connectorStatus {

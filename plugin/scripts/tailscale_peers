@@ -1,0 +1,17 @@
+#!/bin/sh
+# The other devices, their paths and traffic counters, and with a node ID one
+# ping of that device. Read-only: it takes no lock and starts no task. The
+# page asks while its live view is open, and nothing runs between two requests.
+. "${TSKS_ROOT:-/koolshare}/scripts/tailscale_lib.sh" || exit 1
+ts_init || exit 1
+ts_parse_request "$@"
+case $ACTION in *[!A-Za-z0-9]*) valid=0;; *) valid=1;; esac
+[ -z "$ID" ] || shift
+[ "$#" -le 1 ] || valid=0
+if [ "$valid" = 0 ] || [ "${#ACTION}" -gt 64 ]; then
+    ts_reply '{"schema":1,"error":"invalid_action"}'
+    exit 1
+fi
+result=$("$HELPER" peers "$SOCKET" ${ACTION:+"$ACTION"} 2>/dev/null) ||
+    result='{"schema":1,"error":"local_api_unavailable"}'
+ts_reply "$result"

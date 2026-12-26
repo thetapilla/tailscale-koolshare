@@ -69,9 +69,9 @@ def main():
         if args.expect_missing_od:
             parts = [] if package == "hnd64" else ["packages"]
         elif package == "hnd64":
-            parts = ["packages", "switch", "legacy"]
+            parts = ["packages", "switch", "refused"]
         else:
-            parts = ["packages", "legacy", *(["refused"] if package == "hnd" else [])]
+            parts = ["packages", "refused"]
         if args.lifecycle and arch not in lifecycle_arches:
             lifecycle_arches.add(arch)
             parts.append("lifecycle")
