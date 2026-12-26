@@ -7,6 +7,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -14,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +24,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -271,28 +276,38 @@ func mirrorURL(src string) string {
 }
 
 type source struct {
+	name     string // goes before the reason when it fails
 	url      string
 	redirect func(*http.Request, []*http.Request) error
 	total    time.Duration
 }
 
+// downloadReason is a failure in the words the page shows after a source's name.
+type downloadReason string
+
+func (r downloadReason) Error() string { return string(r) }
+
+const badRedirect = downloadReason("重定向到不允许的地址")
+const tooLarge = downloadReason("返回的文件过大")
+
 func releaseRedirect(r *http.Request, via []*http.Request) error {
 	if len(via) > 5 || !trustedURL(r.URL.String(), true) {
-		return errors.New("redirect not allowed")
+		return badRedirect
 	}
 	return nil
 }
-func noRedirect(*http.Request, []*http.Request) error { return errors.New("redirect not allowed") }
+func noRedirect(*http.Request, []*http.Request) error { return badRedirect }
 
 // fetch downloads a release file, falling back to the mirror when GitHub fails.
-// It prints "mirror" when the mirror supplied the file.
+// It prints "mirror" when the mirror supplied the file. Its error names both
+// reasons, for the page to show.
 func fetch(src, dest string, limit int64) error {
 	if !trustedURL(src, false) {
 		return errors.New("download URL not allowed")
 	}
-	sources := []source{{src, releaseRedirect, releaseTotal}}
+	sources := []source{{"GitHub ", src, releaseRedirect, releaseTotal}}
 	if m := mirrorURL(src); m != "" {
-		sources = append(sources, source{m, noRedirect, mirrorTotal})
+		sources = append(sources, source{"镜像", m, noRedirect, mirrorTotal})
 	}
 	used, e := fetchFrom(sources, dest, limit, downloadIdle)
 	if e == nil && used > 0 {
@@ -305,14 +320,32 @@ func fetch(src, dest string, limit int64) error {
 func fetchFrom(sources []source, dest string, limit int64, idle time.Duration) (int, error) {
 	var failures []string
 	for i, s := range sources {
-		e := download(s, dest, limit, idle)
+		e := fetchSource(s, dest, limit, idle)
 		if e == nil {
 			return i, nil
 		}
-		failures = append(failures, e.Error())
+		failures = append(failures, s.name+downloadFailure(e))
 	}
-	return -1, errors.New(strings.Join(failures, "; then: "))
+	return -1, errors.New(strings.Join(failures, "，"))
 }
+
+// fetchSource downloads from one source within its total time. The dialer
+// prefers IPv6 and changes to IPv4 only as long as nothing has connected. Some
+// networks let an IPv6 connection open, then reset it or drop what follows: a
+// download that fails after one is tried once more over IPv4.
+func fetchSource(s source, dest string, limit int64, idle time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), s.total)
+	defer cancel()
+	var ipv6 atomic.Bool
+	e := download(ctx, s, "tcp", &ipv6, dest, limit, idle)
+	if e != nil && ipv6.Load() {
+		e = download(ctx, s, "tcp4", &ipv6, dest, limit, idle)
+	}
+	return e
+}
+
+// dialSource connects to a source; tests replace it.
+var dialSource = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 
 // progress postpones the stall timer whenever the body delivers data.
 type progress struct {
@@ -329,8 +362,10 @@ func (p *progress) Read(b []byte) (int, error) {
 	return n, e
 }
 
-func download(s source, dest string, limit int64, idle time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), s.total)
+// download makes one attempt over network, "tcp" or "tcp4", and sets ipv6 when
+// it opened a connection over IPv6.
+func download(ctx context.Context, s source, network string, ipv6 *atomic.Bool, dest string, limit int64, idle time.Duration) error {
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stall := time.AfterFunc(idle, cancel)
 	defer stall.Stop()
@@ -339,7 +374,18 @@ func download(s source, dest string, limit int64, idle time.Duration) error {
 		return e
 	}
 	req.Header.Set("User-Agent", "tsks-helper")
-	c := &http.Client{CheckRedirect: s.redirect}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	defer t.CloseIdleConnections()
+	t.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		c, e := dialSource(ctx, network, addr)
+		if e == nil {
+			if a, ok := c.RemoteAddr().(*net.TCPAddr); ok && a.IP.To4() == nil {
+				ipv6.Store(true)
+			}
+		}
+		return c, e
+	}
+	c := &http.Client{CheckRedirect: s.redirect, Transport: t}
 	r, e := c.Do(req)
 	if e != nil {
 		return downloadError(ctx, e)
@@ -347,10 +393,10 @@ func download(s source, dest string, limit int64, idle time.Duration) error {
 	defer r.Body.Close()
 	stall.Reset(idle)
 	if r.StatusCode != 200 {
-		return fmt.Errorf("download HTTP %d", r.StatusCode)
+		return downloadReason("返回 HTTP " + strconv.Itoa(r.StatusCode))
 	}
 	if r.ContentLength > limit {
-		return errors.New("download too large")
+		return tooLarge
 	}
 	f, e := os.CreateTemp(filepath.Dir(dest), ".download-*")
 	if e != nil {
@@ -360,7 +406,7 @@ func download(s source, dest string, limit int64, idle time.Duration) error {
 	defer os.Remove(name)
 	n, e := io.Copy(f, io.LimitReader(&progress{r.Body, stall, idle}, limit+1))
 	if e == nil && n > limit {
-		e = errors.New("download limit exceeded")
+		e = tooLarge
 	}
 	if e == nil {
 		e = f.Sync()
@@ -379,11 +425,45 @@ func download(s source, dest string, limit int64, idle time.Duration) error {
 func downloadError(ctx context.Context, e error) error {
 	switch ctx.Err() {
 	case context.Canceled:
-		return errors.New("download stalled")
+		return downloadReason("长时间没有传来数据")
 	case context.DeadlineExceeded:
-		return errors.New("download timed out")
+		return downloadReason("下载超时")
 	}
 	return e
+}
+
+// downloadFailure says in a few words why a source failed, without addresses.
+func downloadFailure(e error) string {
+	var reason downloadReason
+	var dns *net.DNSError
+	var invalid x509.CertificateInvalidError
+	var cert *tls.CertificateVerificationError
+	var timeout net.Error
+	switch {
+	case errors.As(e, &reason):
+		return string(reason)
+	case errors.As(e, &dns):
+		return "域名解析失败"
+	case errors.As(e, &invalid) && invalid.Reason == x509.Expired:
+		return "证书不在有效期内（请检查系统时间）"
+	case errors.As(e, &cert):
+		return "证书校验失败"
+	case errors.Is(e, syscall.ECONNRESET), errors.Is(e, syscall.EPIPE):
+		return "连接被重置"
+	case errors.Is(e, syscall.ECONNREFUSED):
+		return "连接被拒绝"
+	case errors.Is(e, syscall.ENETUNREACH), errors.Is(e, syscall.EHOSTUNREACH):
+		return "网络不可达"
+	case errors.Is(e, io.EOF), errors.Is(e, io.ErrUnexpectedEOF):
+		return "连接中断"
+	case errors.As(e, &timeout) && timeout.Timeout():
+		return "连接超时"
+	}
+	// The innermost error: the ones around it carry the URL and addresses.
+	for inner := e; inner != nil; inner = errors.Unwrap(inner) {
+		e = inner
+	}
+	return "出错：" + plainText(e.Error(), 120)
 }
 func extract(src, meta, dest string) error {
 	b, e := readLimited(meta, 65536)

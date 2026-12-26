@@ -23,7 +23,9 @@ CORE_COMMANDS = r'''
         print(hashlib.sha256(Path(args[1]).read_bytes()).hexdigest())
     elif args[0]=='fetch':
         kind='manifest' if args[1].endswith('manifest.json') else 'archive'
-        if read('fault.json','')=='fetch-'+kind:sys.exit(1)
+        if read('fault.json','')=='fetch-'+kind:
+            # The reasons come on standard error; a crash prints more after its first line.
+            sys.stderr.write(read('fetch-failure.json','GitHub 连接超时，镜像连接被重置\n'));sys.exit(1)
         Path(args[2]).write_text(json.dumps(read('feed.json',{})))
         if read('mirror.json','') in (kind,'both'):print('mirror')
     elif args[0]=='verify':
@@ -374,12 +376,19 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(events().count("已改从镜像下载"), count)
         self.write("mirror.json", "")
         for fault in ("fetch-manifest", "fetch-archive"):
-            with self.subTest(fault=fault):
-                before = events().count("从 GitHub 和镜像下载均失败")
-                self.offer(self.descriptor("1.102.6", "r1", "b" * 40))
-                self.write("fault.json", fault)
-                self.assertNotEqual(self.shell("ts_lock; ts_job_begin 110; ts_core_update", check=False).returncode, 0)
-                self.assertEqual(events().count("从 GitHub 和镜像下载均失败"), before + 1)
+            for output, message in (
+                    ("GitHub 连接超时，镜像连接被重置\n", "下载失败：GitHub 连接超时，镜像连接被重置。请检查网络后重试"),
+                    ("fatal error: runtime: out of memory\n\ngoroutine 1 [running]:\n", "下载失败：fatal error: runtime: out of memory。请检查网络后重试"),
+                    ("", "下载失败。请检查网络后重试")):
+                with self.subTest(fault=fault, output=output):
+                    self.offer(self.descriptor("1.102.6", "r1", "b" * 40))
+                    self.write("fault.json", fault)
+                    self.write("fetch-failure.json", output)
+                    before = events()
+                    self.assertNotEqual(self.shell("ts_lock; ts_job_begin 110; ts_core_update", check=False).returncode, 0)
+                    # One line, the last of the log.
+                    self.assertEqual([line.split(" ", 1)[1] for line in events()[len(before):].splitlines() if "失败" in line], [message])
+                    self.assertNotIn("goroutine", events())
 
     def test_feed_version_and_build_downgrades_are_rejected(self):
         for version, build in (("1.100.0", "r9"), ("1.102.4", "r1")):
@@ -668,7 +677,7 @@ class CoreTests(unittest.TestCase):
 
     def test_a_failed_core_task_shows_its_reason(self):
         for number, (fault, action, reason) in enumerate((
-                ("fetch-manifest", "check", "从 GitHub 和镜像下载均失败，请检查网络、DNS 和系统时间后重试"),
+                ("fetch-manifest", "check", "下载失败：GitHub 连接超时，镜像连接被重置。请检查网络后重试"),
                 ("signature", "check", "核心的发布信息没有通过签名校验，已停止"),
                 ("archive-hash", "update", "下载的核心没有通过校验或无法解包，已停止更新；请稍后重试"),
                 ("persistent-copy", "update", "无法保存新核心，请检查存储空间后重试")), 558):

@@ -4,20 +4,27 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -240,7 +247,7 @@ func TestFetchFallsBackToTheNextSource(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "file")
 			before := mirrorHits.Load()
 			start := time.Now()
-			used, e := fetchFrom([]source{{serve(handler), noRedirect, 3 * time.Second}, {mirror, noRedirect, 3 * time.Second}}, dest, int64(len(body)), 300*time.Millisecond)
+			used, e := fetchFrom([]source{{"GitHub ", serve(handler), noRedirect, 3 * time.Second}, {"镜像", mirror, noRedirect, 3 * time.Second}}, dest, int64(len(body)), 300*time.Millisecond)
 			if e != nil || used != 1 || mirrorHits.Load() != before+1 {
 				t.Fatal(used, e)
 			}
@@ -259,14 +266,14 @@ func TestFetchFallsBackToTheNextSource(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "file")
 	before := mirrorHits.Load()
 	unused := serve(func(w http.ResponseWriter, r *http.Request) { t.Error("mirror contacted") })
-	if used, e := fetchFrom([]source{{mirror, noRedirect, 3 * time.Second}, {unused, noRedirect, 3 * time.Second}}, dest, int64(len(body)), time.Second); e != nil || used != 0 || mirrorHits.Load() != before+1 {
+	if used, e := fetchFrom([]source{{"GitHub ", mirror, noRedirect, 3 * time.Second}, {"镜像", unused, noRedirect, 3 * time.Second}}, dest, int64(len(body)), time.Second); e != nil || used != 0 || mirrorHits.Load() != before+1 {
 		t.Fatal(used, e)
 	}
 	// When every source fails nothing is stored and both reasons are reported.
 	dest = filepath.Join(t.TempDir(), "file")
 	down := serve(release["http error"])
-	_, e := fetchFrom([]source{{down, noRedirect, 3 * time.Second}, {serve(release["stalled"]), noRedirect, 3 * time.Second}}, dest, int64(len(body)), 300*time.Millisecond)
-	if e == nil || !strings.Contains(e.Error(), "HTTP 502") || !strings.Contains(e.Error(), "stalled") {
+	_, e := fetchFrom([]source{{"GitHub ", down, noRedirect, 3 * time.Second}, {"镜像", serve(release["stalled"]), noRedirect, 3 * time.Second}}, dest, int64(len(body)), 300*time.Millisecond)
+	if e == nil || e.Error() != "GitHub 返回 HTTP 502，镜像长时间没有传来数据" {
 		t.Fatal(e)
 	}
 	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
@@ -280,8 +287,130 @@ func TestFetchFallsBackToTheNextSource(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	})
-	if _, e = fetchFrom([]source{{slow, noRedirect, 400 * time.Millisecond}}, dest, int64(len(body)), time.Second); e == nil || !strings.Contains(e.Error(), "timed out") {
+	if _, e = fetchFrom([]source{{"镜像", slow, noRedirect, 400 * time.Millisecond}}, dest, int64(len(body)), time.Second); e == nil || e.Error() != "镜像下载超时" {
 		t.Fatal(e)
+	}
+}
+
+// addrConn passes for a connection to another address.
+type addrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c addrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestFetchTriesIPv4WhenAnOpenIPv6ConnectionFails(t *testing.T) {
+	body := []byte("core")
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	t.Cleanup(good.Close)
+	// Connections open, then are reset or hear nothing more.
+	broken := func(t *testing.T, reset bool) string {
+		l, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { l.Close() })
+		go func() {
+			for {
+				c, e := l.Accept()
+				if e != nil {
+					return
+				}
+				t.Cleanup(func() { c.Close() })
+				if reset {
+					c.Read(make([]byte, 1))
+					c.(*net.TCPConn).SetLinger(0)
+					c.Close()
+				}
+			}
+		}()
+		return l.Addr().String()
+	}
+	closed := func(t *testing.T) string {
+		l, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer l.Close()
+		return l.Addr().String()
+	}
+	usual := dialSource
+	t.Cleanup(func() { dialSource = usual })
+	for _, tc := range []struct {
+		name, first string
+		reset       bool
+		ipv4        func(*testing.T) string
+		total       time.Duration
+		tries       int32
+		failure     string
+	}{
+		{"IPv6 reset", "2001:db8::1", true, func(*testing.T) string { return good.Listener.Addr().String() }, 3 * time.Second, 2, ""},
+		{"IPv6 silent", "2001:db8::1", false, func(*testing.T) string { return good.Listener.Addr().String() }, 3 * time.Second, 2, ""},
+		// The reason is that of the last attempt.
+		{"both fail", "2001:db8::1", true, closed, 3 * time.Second, 2, "镜像连接被拒绝"},
+		// The dialer has settled on IPv4 already: the same again helps nothing.
+		{"IPv4 reset", "192.0.2.1", true, func(*testing.T) string { return good.Listener.Addr().String() }, 3 * time.Second, 1, "镜像连接被重置"},
+		// Both attempts share the source's total time.
+		{"no time left", "2001:db8::1", false, func(*testing.T) string { return good.Listener.Addr().String() }, 100 * time.Millisecond, 1, "镜像下载超时"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := broken(t, tc.reset), tc.ipv4(t)
+			var tries atomic.Int32
+			dialSource = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				tries.Add(1)
+				if network == "tcp4" {
+					return usual(ctx, network, second)
+				}
+				c, e := usual(ctx, network, first)
+				if e != nil {
+					return nil, e
+				}
+				return addrConn{c, &net.TCPAddr{IP: net.ParseIP(tc.first), Port: 443}}, nil
+			}
+			dest := filepath.Join(t.TempDir(), "file")
+			_, e := fetchFrom([]source{{"镜像", "http://mirror.invalid/file", noRedirect, tc.total}}, dest, int64(len(body)), 300*time.Millisecond)
+			got, _ := os.ReadFile(dest)
+			if tc.failure == "" && (e != nil || !bytes.Equal(got, body)) || tc.failure != "" && (e == nil || e.Error() != tc.failure || got != nil) || tries.Load() != tc.tries {
+				t.Fatalf("%v, file %q, %d connections", e, got, tries.Load())
+			}
+		})
+	}
+}
+
+func TestDownloadFailuresAreNamedWithoutAddresses(t *testing.T) {
+	wrap := func(op string, e error) error {
+		addr := &net.TCPAddr{IP: net.ParseIP("203.0.113.9"), Port: 443}
+		return &url.Error{Op: "Get", URL: "https://mirror.invalid/file", Err: &net.OpError{Op: op, Net: "tcp", Source: addr, Addr: addr, Err: e}}
+	}
+	for _, tc := range []struct {
+		e    error
+		want string
+	}{
+		{wrap("dial", &net.DNSError{Err: "i/o timeout", Name: "mirror.invalid", Server: "127.0.0.1:53", IsTimeout: true}), "域名解析失败"},
+		{wrap("dial", os.NewSyscallError("connect", syscall.ETIMEDOUT)), "连接超时"},
+		{wrap("read", os.ErrDeadlineExceeded), "连接超时"},
+		{wrap("dial", os.NewSyscallError("connect", syscall.ECONNREFUSED)), "连接被拒绝"},
+		{wrap("dial", os.NewSyscallError("connect", syscall.ENETUNREACH)), "网络不可达"},
+		{wrap("dial", os.NewSyscallError("connect", syscall.EHOSTUNREACH)), "网络不可达"},
+		{wrap("read", os.NewSyscallError("read", syscall.ECONNRESET)), "连接被重置"},
+		{&url.Error{Op: "Get", URL: "https://mirror.invalid/file", Err: io.EOF}, "连接中断"},
+		{io.ErrUnexpectedEOF, "连接中断"},
+		{&url.Error{Op: "Get", URL: "https://mirror.invalid/file", Err: &tls.CertificateVerificationError{Err: x509.CertificateInvalidError{Reason: x509.Expired}}}, "证书不在有效期内（请检查系统时间）"},
+		{&url.Error{Op: "Get", URL: "https://mirror.invalid/file", Err: &tls.CertificateVerificationError{Err: x509.CertificateInvalidError{Reason: x509.NotAuthorizedToSign}}}, "证书校验失败"},
+		{&url.Error{Op: "Get", URL: "https://mirror.invalid/file", Err: &tls.CertificateVerificationError{Err: x509.HostnameError{Certificate: &x509.Certificate{}, Host: "mirror.invalid"}}}, "证书校验失败"},
+		{wrap("write", errors.New("odd\x1b\nreason")), "出错：oddreason"},
+		{&os.PathError{Op: "write", Path: "/tmp/tailscale3/.download-1", Err: syscall.ENOSPC}, "出错：no space left on device"},
+	} {
+		if got := downloadFailure(tc.e); got != tc.want {
+			t.Errorf("%v: %q, want %q", tc.e, got, tc.want)
+		}
+	}
+	s := httptest.NewTLSServer(http.NotFoundHandler())
+	defer s.Close()
+	s.Config.ErrorLog = log.New(io.Discard, "", 0)
+	if _, e := fetchFrom([]source{{"镜像", s.URL, noRedirect, 3 * time.Second}}, filepath.Join(t.TempDir(), "file"), 1, time.Second); e == nil || e.Error() != "镜像证书校验失败" {
+		t.Error(e)
 	}
 }
 

@@ -121,10 +121,16 @@ ts_core_recover() {
     TS_REASON=$reason
 }
 # The helper tries GitHub first and its mirror second. Neither is trusted:
-# callers verify the signature and hashes of whatever was downloaded.
+# callers verify the signature and hashes of whatever was downloaded. When both
+# fail, its first line of output says why.
 ts_core_fetch() {
     local origin
-    origin=$("$HELPER" fetch "$1" "$2" "$3") || { ts_fail '从 GitHub 和镜像下载均失败，请检查网络、DNS 和系统时间后重试'; return 1; }
+    origin=$("$HELPER" fetch "$1" "$2" "$3" 2>&1) || {
+        origin=${origin%%"
+"*}
+        ts_fail "下载失败${origin:+：${origin}}。请检查网络后重试"
+        return 1
+    }
     [ "$origin" != mirror ] || ts_job_log '无法从 GitHub 下载，已改从镜像下载；内容仍按签名和哈希校验'
 }
 ts_core_check() {

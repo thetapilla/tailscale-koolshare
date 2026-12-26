@@ -429,7 +429,7 @@ Tailnet 开启了网络流日志时，核心发现日志上传已关闭，会把
 | `routes-wire ENCODED` | 严格解码 `b64.` + 无填充 base64url 的 UTF-8 数据，再做同样的网段校验 |
 | `apply-prefs SOCKET LIST EXIT CONNECTOR ACCEPT DNS RELAY` | 读取偏好（连接器开启时再读学习记录）和核心版本，按归属规则决定是否写宣告列表，再用一次 `PATCH /localapi/v0/prefs` 写入全部托管偏好。要写宣告列表时，先把合并后的偏好交给 `POST /localapi/v0/check-prefs` 检查：tailscaled 收到带 `AdvertiseRoutesSet` 的编辑时，会在检查之前清空连接器的学习记录，被拒绝的编辑也不例外。`EXIT`、`CONNECTOR`、`ACCEPT`、`DNS` 取 `0` 或 `1`；`RELAY` 取 `off` 或端口号，只写给 1.86 及以后的核心。输出两项，以空格分隔：宣告列表 `keep` 或 `set`，中继 `on`、`off` 或 `unsupported`。读取失败退出码为 3，不写入；写入或检查没有结果为 4；tailscaled 拒绝这组偏好时为 5，输出 `refused` 加上它给出的原因（脱敏、去掉控制字符），不写入；参数错误为 1 |
 | `appc-prime SOCKET` | 查询分配给本机的精确域名并等待学习，输出分配、查询、学习的计数和拒绝标志；本地读取出错时退出码为 1，部分查询失败时仍返回统计 |
-| `fetch URL DEST MAX_BYTES` | 有大小和时间上限的 HTTPS 下载，只接受允许的发布、CDN 和镜像主机；发布地址失败后改用镜像，由镜像完成时输出 `mirror` |
+| `fetch URL DEST MAX_BYTES` | 有大小和时间上限的 HTTPS 下载，只接受允许的发布、CDN 和镜像主机；发布地址失败后改用镜像，由镜像完成时输出 `mirror`；都失败时在标准错误输出一行中文，写明各自的原因 |
 | `verify ENVELOPE PUBKEY ARCH` | 校验签名和清单，输出所选架构的扁平描述符 |
 | `extract ARCHIVE DESCRIPTOR DEST` | 校验归档和核心的哈希、大小、结构和 ELF 架构，安全解包 |
 | `keygen PRIVATE_FILE PUBLIC_FILE` | 生成十六进制的 Ed25519 密钥文件，供构建主机使用 |
@@ -503,7 +503,7 @@ https://github.com/thetapilla/tailscale-koolshare/releases/download/core-v<VERSI
 
 镜像只是第二条下载线路，不参与信任：清单的签名和归档的哈希仍由插件用公钥校验，镜像内容被替换只会导致更新失败。镜像只接受稳定清单和 `core-v<VERSION>-<BUILD>/tailscale-core_<VERSION>_<BUILD>_<ARCH>.tar.gz` 两类路径，不接受查询参数、端口和重定向；清单中签名的下载地址仍是发布地址。
 
-`fetch` 先请求发布地址，允许重定向到 GitHub 的资源主机，总时限 180 秒。连接失败、状态码不是 200、超出大小上限、30 秒收不到数据或超过总时限时，改为请求镜像：总时限 480 秒，同样在 30 秒收不到数据时放弃。两处都失败时返回两处的原因，不写入目标文件。请求的 `User-Agent` 为 `tsks-helper`。
+`fetch` 先请求发布地址，允许重定向到 GitHub 的资源主机，总时限 180 秒。连接失败、状态码不是 200、超出大小上限、30 秒收不到数据或超过总时限时，改为请求镜像：总时限 480 秒，同样在 30 秒收不到数据时放弃。每个地址优先走 IPv6；如果 IPv6 已经连上、下载却失败，就在同一地址剩下的时间里只用 IPv4 再试一次，因为有的网络会放行 IPv6 连接，再把它重置或丢掉后面的数据。两处都失败时返回两处的原因，不带网址和 IP 地址，不写入目标文件。请求的 `User-Agent` 为 `tsks-helper`。
 
 核心发布工作流的 `mirror` 任务在稳定清单更新后运行 `tools/mirror_core.py`：验证清单签名，按清单核对每个归档的大小和 SHA-256，先上传归档、最后上传清单，所以镜像上的清单不会指向还没上传的归档。归档以不可变的缓存策略保存，清单要求每次重新验证。已存在且大小相符的归档不重复上传。
 
