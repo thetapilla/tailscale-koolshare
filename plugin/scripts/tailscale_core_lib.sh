@@ -372,7 +372,7 @@ ts_core_switch() {
     # The daemon may have saved a login since the first look.
     ts_core_login || { ts_core_recover; return 1; }
     if [ "$CORE_HAD_STATE" = 1 ]; then
-        cp -p "$STATE" "$DATA/update.state" && chmod 600 "$DATA/update.state" || {
+        rm -f "$DATA/update.state" && cp -p "$STATE" "$DATA/update.state" && chmod 600 "$DATA/update.state" || {
             ts_fail '无法备份连接身份，请检查存储空间'; ts_core_recover; return 1;
         }
     fi

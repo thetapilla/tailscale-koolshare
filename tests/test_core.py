@@ -931,6 +931,16 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(self.state.read_text(), SNAPSHOT)
                 self.assertFalse((self.data / "update.txn").exists())
 
+    def test_copies_of_the_identity_are_not_written_through_what_was_left_there(self):
+        other = self.base / "another-file"
+        for path in (self.data / "update.state", self.state.with_name("tailscaled.state.recovery")):
+            path.unlink(missing_ok=True)
+            path.symlink_to(other)
+        other.write_text("another program's")
+        (self.mock / "fail-start-target").write_text(self.new)
+        self.assertEqual(self.shell("ts_lock; ts_core_update", check=False).returncode, 2)
+        self.assertEqual((self.state.read_text(), self.state.is_symlink(), other.read_text()), (IDENTITY, False, "another program's"))
+
     def test_interrupted_committed_finishes_without_undoing_new_identity(self):
         self.journal("committed")
         self.shell("ts_lock; ts_core_recover")

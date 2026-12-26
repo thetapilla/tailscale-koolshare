@@ -2708,6 +2708,9 @@ class BackendTests(unittest.TestCase):
     def test_an_interface_that_cannot_be_read_is_not_the_usual_one(self):
         failing = 'nvram() { [ "$2" != lan_ifname ] || return 1; "$MOCK_ROOT/nvram" "$@"; }; '
         self.assertNotEqual(self.shell(failing + "ts_lan", check=False).returncode, 0)
+        # A value counts whatever status it comes with: firmware families have their own nvram.
+        odd = 'nvram() { "$MOCK_ROOT/nvram" "$@"; return 1; }; '
+        self.assertEqual(self.shell(odd + 'ts_lan; echo "$LAN_IF $LAN_CIDR"').stdout, "br0 192.168.50.0/24\n")
         self.write("nvram.json", dict(self.read("nvram.json"), lan_ifname=""))
         self.assertEqual(self.shell('ts_lan; echo "$LAN_IF"').stdout, "br0\n")
 

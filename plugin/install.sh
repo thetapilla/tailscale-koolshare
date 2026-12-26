@@ -374,7 +374,7 @@ restore() {
     if [ -f "$STAGE/state.present" ]; then
         # Replaced whole, and only once the copy is on the disk: a power loss
         # must not leave half an identity, or an empty one.
-        cp -p "$STAGE/state" "$STATE.restored" && sync && mv -f "$STATE.restored" "$STATE" || { rm -f "$STATE.restored"; rc=1; }
+        rm -f "$STATE.restored" && cp -p "$STAGE/state" "$STATE.restored" && sync && mv -f "$STATE.restored" "$STATE" || { rm -f "$STATE.restored"; rc=1; }
     fi
     # The backup is deleted next.
     sync

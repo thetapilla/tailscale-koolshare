@@ -524,7 +524,7 @@ ts_ipv4() {
 
 ts_lan() {
     # One that cannot be read is not one the firmware does not set.
-    LAN_IF=$(nvram get lan_ifname 2>/dev/null) || return 1
+    LAN_IF=$(nvram get lan_ifname 2>/dev/null) || [ -n "$LAN_IF" ] || return 1
     [ -n "$LAN_IF" ] || LAN_IF=br0
     case $LAN_IF in *[!A-Za-z0-9_.:-]*|-*|'') return 1;; esac
     [ "${#LAN_IF}" -le 15 ] || return 1

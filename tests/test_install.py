@@ -416,6 +416,14 @@ exec "$2" "$3"'''
         self.assertEqual({path.name: path.read_text() for path in folder.iterdir()}, {'tailscaled.state': 'damaged'})
         self.assertEqual([path.read_text() for path in self.ks.glob('.tailscale-install.*/state')], ['preserved-identity'])
 
+    def test_the_identity_is_not_put_back_through_a_link(self):
+        self.installed(); (self.mock / 'fail-start').touch()
+        folder = self.ks / 'configs/tailscale'
+        other = self.base / 'another-file'; other.write_text('mine')
+        (folder / 'tailscaled.state.restored').symlink_to(other)
+        self.install(False)
+        self.assertEqual(((folder / 'tailscaled.state').read_text(), (folder / 'tailscaled.state').is_symlink(), other.read_text()), ('preserved-identity', False, 'mine'))
+
     def test_the_identity_is_on_the_disk_before_it_replaces_the_old_one(self):
         # A rename can reach the disk before the content it names: after a
         # power loss the identity would be empty.
