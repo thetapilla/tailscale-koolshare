@@ -396,6 +396,8 @@ class CoreTests(unittest.TestCase):
                 self.offer(self.descriptor(version, build, "b" * 40))
                 self.assertNotEqual(self.shell("ts_lock; ts_core_update", check=False).returncode, 0)
                 self.assert_untouched()
+                # Nothing of the refused offer stays in memory.
+                self.assertEqual([path.name for path in self.run.glob("feed-*")], [])
 
     def test_same_target_requires_matching_metadata_and_binary_hash(self):
         offered = self.descriptor("1.102.4", "r2", "b" * 40)
@@ -686,8 +688,19 @@ class CoreTests(unittest.TestCase):
                 self.assertNotEqual(self.entry("tailscale_core", str(number), action, check=False).returncode, 0)
                 self.assertEqual(json.loads((self.web / f"tailscale3_{number}.json").read_text())["message"], reason)
                 self.assertIn(reason, (self.web / f"tailscale3_{number}.log").read_text())
-        # The reason for a recovery that fails is shown as well.
+        # So is what is wrong with this router: its settings, or its core.
         self.write("fault.json", "")
+        self.write("config.json", dict(self.read("config.json"), tailscale_port="80"))
+        self.assertNotEqual(self.entry("tailscale_core", "565", "update", check=False).returncode, 0)
+        self.assertEqual(json.loads((self.web / "tailscale3_565.json").read_text())["message"], "已保存的设置无效，未切换核心；请在插件页面重新应用设置后再试")
+        self.write("config.json", dict(self.read("config.json"), tailscale_port="22893"))
+        core = self.data / self.old / "tailscale.combined"
+        intact = core.read_text()
+        core.write_text("")
+        self.assertNotEqual(self.entry("tailscale_core", "566", "check", check=False).returncode, 0)
+        self.assertEqual(json.loads((self.web / "tailscale3_566.json").read_text())["message"], "当前核心无法运行，请重新安装插件")
+        core.write_text(intact)
+        # The reason for a recovery that fails is shown as well.
         (self.data / "update.txn").write_text("invalid JSON")
         for number, script, action in ((570, "tailscale_core", "check"), (571, "tailscale_config", "stop")):
             self.entry(script, str(number), action, check=False)

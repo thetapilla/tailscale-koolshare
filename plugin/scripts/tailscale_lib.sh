@@ -466,7 +466,8 @@ ts_config_snapshot() {
 
 # Saves the switches of the snapshot BITS, the route list ROUTES and the ports
 # PORT and RELAY_PORT when given. The service is turned on last and off first:
-# cut short in between, this leaves it off, never on with half of the settings.
+# cut short while it is being turned on or off, this leaves it off, not on with
+# half of the settings.
 ts_config_apply() {
     local remaining=$1 key bit enable=0
     [ "$TS_LOCKED" = 1 ] && ts_bits_valid "$remaining" || return 1

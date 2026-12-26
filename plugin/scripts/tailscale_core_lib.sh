@@ -148,20 +148,25 @@ ts_core_fetch() {
     [ "$origin" != mirror ] || ts_job_log '无法从 GitHub 下载，已改从镜像下载；内容仍按签名和哈希校验'
 }
 ts_core_check() {
-    local arch= current version= comparison tmp installed_build=legacy offered_build=
-    ts_vars @"$DATA/current/descriptor.json" arch=arch installed_build=build || return 1
-    case $arch in arm|arm64) ;; *) ts_fail '无法读取当前核心的信息，请重新安装插件'; return 1;; esac
-    tmp=$RUN/feed-${TS_JOB:-$$}
+    local tmp=$RUN/feed-${TS_JOB:-$$} rc=0
     # What an interrupted operation downloaded would stay in memory. The helper
     # writes to .download-* and renames that when it is complete.
     rm -rf "$RUN"/feed-* "$RUN"/core-[0-9]* "$RUN"/.download-*
+    ts_core_check_feed "$tmp" || rc=1
+    rm -f "$tmp.json" "$tmp.descriptor"
+    return "$rc"
+}
+# Downloads the feed to TMP.json and saves what it offers.
+ts_core_check_feed() {
+    local tmp=$1 arch= current version= comparison installed_build=legacy offered_build=
+    ts_vars @"$DATA/current/descriptor.json" arch=arch installed_build=build || :
+    case $arch in arm|arm64) ;; *) ts_fail '无法读取当前核心的信息，请重新安装插件'; return 1;; esac
     ts_job_write running checking '正在检查核心更新'
     ts_core_fetch 'https://github.com/thetapilla/tailscale-koolshare/releases/download/core-stable/manifest.json' "$tmp.json" 65536 || return 1
     "$HELPER" verify "$tmp.json" "$DATA/release.pub" "$arch" >"$tmp.descriptor" || {
-        rm -f "$tmp.json" "$tmp.descriptor"
         ts_fail '核心的发布信息没有通过签名校验，已停止'; return 1;
     }
-    current=$("$HELPER" version "$DATA/current/tailscale.combined") || return 1
+    current=$("$HELPER" version "$DATA/current/tailscale.combined") || { ts_fail '当前核心无法运行，请重新安装插件'; return 1; }
     ts_vars @"$tmp.descriptor" version=version offered_build=build || return 1
     [ -n "$version" ] || return 1
     comparison=$("$HELPER" compare "$version" "$current") || return 1
@@ -179,7 +184,6 @@ ts_core_check() {
     cp "$tmp.descriptor" "$DATA/.available.$$" && chmod 600 "$DATA/.available.$$" && mv -f "$DATA/.available.$$" "$DATA/available.json" ||
         { ts_fail '无法保存核心的发布信息，请检查存储空间'; return 1; }
     mv -f "$tmp.json" "$DATA/available.signed.json"
-    rm -f "$tmp.descriptor"
     ts_job_log "核心 $version 的发布信息已通过签名校验"
 }
 # Sets the caller's "available" to the free KiB of the core store.
@@ -305,7 +309,7 @@ ts_core_switch() {
     CORE_OLD=$(ts_core_target "$DATA/current") || return 1
     [ "$CORE_NEW" != "$CORE_OLD" ] || return 0
     ts_core_valid "$DATA/$CORE_NEW" && ts_core_valid "$DATA/$CORE_OLD" || return 1
-    ts_config_read || return 1
+    ts_config_read || { ts_fail '已保存的设置无效，未切换核心；请在插件页面重新应用设置后再试'; return 1; }
     # A login adds a profile to the state and a logout removes it, while the
     # file itself stays: only a login is an identity to keep.
     CORE_ENABLED=$ENABLE; CORE_HAD_STATE=0
