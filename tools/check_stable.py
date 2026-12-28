@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Discover stable upstream versions; skip only a verified current/newer feed."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,16 +16,20 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def update_needed(version, helper):
+    """Return whether this version has to be built, and the SHA-256 of the
+    verified feed that is public now, or None."""
     # A fresh checkout without a native verifier must never trust an unsigned
     # payload or the mere existence of an immutable release to suppress repair.
     if not helper.is_file():
-        return True
+        return True, None
     try:
-        _, current = remote_manifest(STABLE_URL, missing_ok=True, helper=helper)
+        feed, current = remote_manifest(STABLE_URL, missing_ok=True, helper=helper)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Signed stable feed could not be verified; requesting a build: {type(error).__name__}", file=sys.stderr)
-        return True
-    return current is None or identity(current["arm"]) < identity({"version": version, "build": RECIPE["build"]})
+        return True, None
+    if current is None:
+        return True, None
+    return identity(current["arm"]) < identity({"version": version, "build": RECIPE["build"]}), hashlib.sha256(feed).hexdigest()
 
 
 def main():
@@ -41,9 +46,9 @@ def main():
         raise ValueError("expected stable numeric Tailscale version")
     commit = source_commit(version)
     tag = f'core-v{version}-{RECIPE["build"]}'
-    needed = update_needed(version, args.helper)
+    needed, feed = update_needed(version, args.helper)
     result = {"version": version, "tag": tag, "needed": str(needed).lower(),
-              "source_commit": commit, "build": RECIPE["build"], "recipe_key": recipe_hash()}
+              "source_commit": commit, "build": RECIPE["build"], "recipe_key": recipe_hash(), "feed": feed or ""}
     print(json.dumps(result))
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:

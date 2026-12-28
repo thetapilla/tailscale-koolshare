@@ -9,13 +9,19 @@ mirrored feed never names a file the mirror does not hold.
 Routers read the feed before every download, so only the core it names is ever
 asked for. Archives of older cores are removed once that feed is in place; they
 stay available from their GitHub releases.
+
+For a while after a release, GitHub's public address may still give the feed
+from before. So the job that read or published the feed tells its SHA-256, and
+no other feed is mirrored.
 """
+import argparse
 import datetime
 import hashlib
 import hmac
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree
@@ -27,6 +33,8 @@ BUCKET = "tailscale-core"
 RELEASES = f"https://github.com/{REPO}/releases/download/"
 IMMUTABLE = "public, max-age=31536000, immutable"
 EMPTY = hashlib.sha256(b"").hexdigest()
+# Seconds between two looks at the feed, and how long the right one may take.
+PAUSE, PATIENCE = 10, 600
 ARCHIVE = re.compile(r"core-v([0-9]+)\.([0-9]*[02468])\.([0-9]+)-r([1-9][0-9]{0,5})/tailscale-core_\1\.\2\.\3_r\4_(?:arm|arm64)\.tar\.gz")
 
 
@@ -121,9 +129,30 @@ def matches(data, artifact):
     return data is not None and len(data) == artifact["size"] and hashlib.sha256(data).hexdigest() == artifact["sha256"]
 
 
-def mirror(bucket, fetch=download, verify=verify_manifest):
-    """Bring the bucket to the signed stable feed's core alone; return the uploaded and the removed keys."""
-    feed = fetch(STABLE_URL, MAX_MANIFEST)
+def public_feed(expected, fetch, pause):
+    """Return the feed with this SHA-256 as soon as GitHub gives it."""
+    for waited in range(0, PATIENCE + 1, PAUSE):
+        if waited:
+            pause(PAUSE)
+        try:
+            feed = fetch(STABLE_URL, MAX_MANIFEST)
+        except urllib.error.HTTPError as error:
+            if error.code not in (404, 500, 502, 503, 504):
+                raise
+            error.close()
+            answer = f"status {error.code}"
+        else:
+            if hashlib.sha256(feed).hexdigest() == expected:
+                return feed
+            answer = "another feed"
+        print(f"after {waited} s GitHub still gives {answer}", flush=True)
+    raise RuntimeError("GitHub does not give the feed that this run is about; the mirror was left as it was")
+
+
+def mirror(bucket, expected, fetch=download, verify=verify_manifest, pause=time.sleep):
+    """Bring the bucket to the core alone that the signed stable feed with the
+    SHA-256 expected names; return the uploaded and the removed keys."""
+    feed = public_feed(expected, fetch, pause)
     uploaded, cores = [], []
     for arch, artifact in sorted(verify(feed).items()):
         if not artifact["url"].startswith(RELEASES):
@@ -159,12 +188,17 @@ def mirror(bucket, fetch=download, verify=verify_manifest):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--feed", required=True, help="SHA-256 of the feed to mirror")
+    args = parser.parse_args()
+    if not re.fullmatch("[0-9a-f]{64}", args.feed):
+        parser.error("--feed is not a SHA-256")
     names = ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")
     account, key_id, secret = (os.environ.get(name, "") for name in names)
     if not (account and key_id and secret):
         print("::notice::Mirror credentials are not configured; nothing was mirrored.")
         return 0
-    uploaded, removed = mirror(Bucket(account, key_id, secret, os.environ.get("R2_SESSION_TOKEN")))
+    uploaded, removed = mirror(Bucket(account, key_id, secret, os.environ.get("R2_SESSION_TOKEN")), args.feed)
     for action, keys in (("uploaded", uploaded), ("removed", removed)):
         if keys:
             print(action + ": " + ", ".join(keys))

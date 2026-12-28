@@ -123,6 +123,7 @@ python3 tools/release_core.py --key .secrets/release.key
 稳定源更新后，`mirror` 任务把签名清单和它列出的两个归档复制到下载镜像（Cloudflare R2 存储桶 `tailscale-core`），然后删除镜像上更旧的核心归档，镜像只留最新的核心：
 
 - 凭据从 `core-release` 环境的 `R2_ACCOUNT_ID`、`R2_ACCESS_KEY_ID` 和 `R2_SECRET_ACCESS_KEY` 读取，应当是只允许读写该存储桶对象的 R2 令牌（读写权限包含列出和删除对象）。三项没有配齐时，任务给出提示并跳过，不影响发布。
+- 清单刚更新时，GitHub 的公开地址可能还会给旧的，所以镜像任务按哈希等这次的清单出现；10 分钟还没等到就失败，镜像保持原样。
 - 镜像上传失败不会回滚已经完成的发布。修好后手动运行这个工作流即可补齐，不需要发布新核心。
 
 不可变规则：

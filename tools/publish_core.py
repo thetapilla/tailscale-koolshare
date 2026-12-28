@@ -177,6 +177,13 @@ def existing_manifest(release, tag, descriptors):
     return data
 
 
+def announce(feed):
+    """Tell the mirror job which feed is public now."""
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"feed={hashlib.sha256(feed).hexdigest()}", file=output)
+
+
 def main(release_only=False):
     out = ROOT / "build/core-release"
     descriptors = validate_archives(out)
@@ -184,11 +191,11 @@ def main(release_only=False):
     tag = f'core-v{desc["version"]}-{desc["build"]}'
     release = release_by_tag(tag)
     stable = release_by_tag("core-stable")
-    current = None
+    feed = current = None
     if stable is not None:
         if stable.get("draft"):
             raise RuntimeError("stable feed release is a draft; manually resolve it before retrying")
-        _, current = remote_manifest(STABLE_URL, missing_ok=True)
+        feed, current = remote_manifest(STABLE_URL, missing_ok=True)
         if current is not None:
             if identity(desc) < identity(current["arm"]):
                 raise RuntimeError("refusing to downgrade the signed stable version/build")
@@ -210,7 +217,10 @@ def main(release_only=False):
         gh("release", "edit", tag, "--draft=false", "--latest=false")
         readback_assets(descriptors)
         envelope = (out / "manifest.json").read_bytes()
-    if release_only or current == descriptors:
+    if release_only:
+        return
+    if current == descriptors:
+        announce(feed)
         return
     if stable is None:
         gh("release", "create", "core-stable", "--target", os.environ["GITHUB_SHA"], "--title", STABLE_TITLE,
@@ -219,6 +229,7 @@ def main(release_only=False):
         manifest = Path(temporary) / "manifest.json"
         manifest.write_bytes(envelope)
         gh("release", "upload", "core-stable", str(manifest), "--clobber")
+    announce(envelope)
 
 
 if __name__ == "__main__":

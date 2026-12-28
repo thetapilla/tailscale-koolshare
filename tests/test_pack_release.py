@@ -57,7 +57,7 @@ class ReleasePublicationTests(unittest.TestCase):
             "json_url": mock.patch.object(publish_core, "json_url", side_effect=self.api),
             "request": mock.patch.object(publish_core, "request", side_effect=self.download),
             "gh": mock.patch.object(publish_core, "gh", side_effect=self.github),
-            "env": mock.patch.dict("os.environ", {"GITHUB_SHA": "a" * 40}),
+            "env": mock.patch.dict("os.environ", {"GITHUB_SHA": "a" * 40, "GITHUB_OUTPUT": str(self.root / "output")}),
             "recipe": mock.patch.dict(publish_core.RECIPE, build="r1"),
         }
         for name, patch in patches.items():
@@ -182,6 +182,24 @@ class ReleasePublicationTests(unittest.TestCase):
         self.gh_mock.assert_not_called()
         for desc in self.descriptors.values():
             self.assertIn(("download", desc["url"]), self.events)
+
+    def test_the_mirror_learns_which_feed_is_public(self):
+        output = self.root / "output"
+        output.touch()
+
+        def announced(**options):
+            before = output.read_text()
+            publish_core.main(**options)
+            return output.read_text()[len(before):]
+
+        self.assertEqual(announced(release_only=True), "")
+        self.releases.clear()
+        for uploads, envelope in ((1, b"local envelope"), (1, b"local envelope"), (2, b"remote envelope")):
+            # Published just now, in order already, and resumed from the public release.
+            if uploads == 2:
+                self.stable_bytes = None
+            self.assertEqual(announced(), f"feed={hashlib.sha256(envelope).hexdigest()}\n")
+            self.assertEqual((len(self.uploads), self.stable_bytes), (uploads, envelope))
 
     def test_stable_feed_never_moves_backwards(self):
         self.releases["core-stable"] = {}
@@ -350,7 +368,7 @@ class StableCheckTests(unittest.TestCase):
 
     def test_missing_verifier_never_skips_build(self):
         with mock.patch.object(check_stable, "remote_manifest") as remote:
-            self.assertTrue(check_stable.update_needed("1.102.4", self.helper.with_name("missing")))
+            self.assertEqual(check_stable.update_needed("1.102.4", self.helper.with_name("missing")), (True, None))
             remote.assert_not_called()
 
     def test_skip_only_when_verified_feed_is_same_or_newer(self):
@@ -359,15 +377,28 @@ class StableCheckTests(unittest.TestCase):
             with self.subTest(version=version, build=build), \
                  mock.patch.object(check_stable, "RECIPE", dict(check_stable.RECIPE, build="r2")), \
                  mock.patch.object(check_stable, "remote_manifest", return_value=(b"signed", {"arm": {"version": version, "build": build}})) as remote:
-                self.assertEqual(check_stable.update_needed("1.102.4", self.helper), needed)
+                self.assertEqual(check_stable.update_needed("1.102.4", self.helper), (needed, hashlib.sha256(b"signed").hexdigest()))
                 remote.assert_called_once_with(publish_core.STABLE_URL, missing_ok=True, helper=self.helper)
 
     def test_missing_or_invalid_signed_feed_requests_build(self):
         with mock.patch.object(check_stable, "remote_manifest", return_value=(None, None)):
-            self.assertTrue(check_stable.update_needed("1.102.4", self.helper))
+            self.assertEqual(check_stable.update_needed("1.102.4", self.helper), (True, None))
         for error in (ValueError("bad signature"), subprocess.CalledProcessError(1, "verify"), not_found()):
             with self.subTest(error=type(error)), mock.patch.object(check_stable, "remote_manifest", side_effect=error):
-                self.assertTrue(check_stable.update_needed("1.102.4", self.helper))
+                self.assertEqual(check_stable.update_needed("1.102.4", self.helper), (True, None))
+
+    def test_the_mirror_learns_which_feed_the_check_found(self):
+        output = self.helper.with_name("output")
+        for found in ((False, "f" * 64), (True, None)):
+            output.write_text("")
+            with self.subTest(found=found), mock.patch.object(sys, "argv", ["check_stable.py", "--version", "1.102.4"]), \
+                 mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(output)}), \
+                 mock.patch.object(check_stable, "source_commit", return_value="a" * 40), \
+                 mock.patch.object(check_stable, "update_needed", return_value=found):
+                check_stable.main()
+                lines = output.read_text().splitlines()
+                self.assertIn("feed=" + (found[1] or ""), lines)
+                self.assertIn("needed=" + str(found[0]).lower(), lines)
 
 
 if __name__ == "__main__":

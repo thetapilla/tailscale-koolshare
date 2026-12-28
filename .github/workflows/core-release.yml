@@ -21,6 +21,7 @@ jobs:
     outputs:
       needed: ${{ steps.check.outputs.needed }}
       version: ${{ steps.check.outputs.version }}
+      feed: ${{ steps.check.outputs.feed }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -211,6 +212,8 @@ jobs:
     permissions:
       contents: write
     environment: core-release
+    outputs:
+      feed: ${{ steps.publish.outputs.feed }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -237,7 +240,8 @@ jobs:
           umask 077
           printf '%s\n' "$TSKS_SIGNING_KEY" > .secrets/ci-signing.key
           python3 tools/release_core.py --key .secrets/ci-signing.key
-      - name: Publish immutable release and advance signed feed
+      - id: publish
+        name: Publish immutable release and advance signed feed
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/publish_core.py
@@ -272,7 +276,9 @@ jobs:
           go build -mod=readonly -buildvcs=false -trimpath -o build/tsks-helper ./cmd/tsks-helper
       - name: Mirror the signed feed and its archives
         env:
+          # The feed that was published just now, or the one that the check found.
+          FEED: ${{ needs.publish.result == 'skipped' && needs.check.outputs.feed || needs.publish.outputs.feed }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python3 tools/mirror_core.py
+        run: python3 tools/mirror_core.py --feed "$FEED"

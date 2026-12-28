@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import unittest
 from unittest import mock
+import urllib.error
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -41,15 +42,19 @@ class MirrorTests(unittest.TestCase):
                                    "sha256": hashlib.sha256(data).hexdigest()}
                             for arch, data in self.archives.items()}
         self.fetched = []
+        self.early = []  # what GitHub answers before it gives the feed that is public now
 
     def fetch(self, url, limit):
         self.fetched.append(url)
         if url == mirror_core.STABLE_URL:
-            return self.feed
+            answer = self.early.pop(0) if self.early else self.feed
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
         return next(data for arch, data in self.archives.items() if url.endswith(self.keys[arch]))
 
-    def run_mirror(self, bucket):
-        return mirror_core.mirror(bucket, fetch=self.fetch, verify=lambda feed: self.descriptors)
+    def run_mirror(self, bucket, pause=None):
+        return mirror_core.mirror(bucket, hashlib.sha256(self.feed).hexdigest(), fetch=self.fetch, verify=lambda feed: self.descriptors, pause=pause)
 
     def test_archives_are_uploaded_before_the_feed_that_names_them(self):
         bucket = FakeBucket()
@@ -69,6 +74,31 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(self.run_mirror(bucket), ([], []))
         self.assertEqual(bucket.puts, [])
         self.assertEqual(self.fetched, [mirror_core.STABLE_URL])
+
+    def test_the_feed_from_before_the_release_is_waited_out(self):
+        bucket = FakeBucket()
+        self.run_mirror(bucket)
+        before, self.feed = self.feed, b'{"payload":"newer","signature":"feed"}'
+        # While it is replaced there may be none at all for a moment.
+        self.early, pauses = [before, urllib.error.HTTPError(mirror_core.STABLE_URL, 404, "not found", {}, None), before], []
+        self.assertEqual(self.run_mirror(bucket, pauses.append), (["core-stable/manifest.json"], []))
+        self.assertEqual(bucket.objects["core-stable/manifest.json"], self.feed)
+        self.assertEqual(pauses, [mirror_core.PAUSE] * 3)
+
+    def test_another_feed_never_takes_the_mirror_back(self):
+        bucket = FakeBucket()
+        self.run_mirror(bucket)
+        bucket.log.clear()
+        self.early, pauses = [b'{"payload":"older","signature":"feed"}'] * 1000, []
+        with self.assertRaisesRegex(RuntimeError, "left as it was"):
+            self.run_mirror(bucket, pauses.append)
+        self.assertEqual((bucket.log, bucket.objects["core-stable/manifest.json"]), ([], self.feed))
+        self.assertEqual(sum(pauses), mirror_core.PATIENCE)
+
+    def test_a_refused_request_is_not_waited_out(self):
+        self.early = [urllib.error.HTTPError(mirror_core.STABLE_URL, 403, "forbidden", {}, None)]
+        with self.assertRaises(urllib.error.HTTPError):
+            self.run_mirror(FakeBucket())
 
     def test_missing_archive_and_stale_feed_are_repaired(self):
         bucket = FakeBucket()
@@ -175,12 +205,27 @@ class MirrorTests(unittest.TestCase):
             raise ValueError("bad signature")
 
         with self.assertRaisesRegex(ValueError, "bad signature"):
-            mirror_core.mirror(bucket, fetch=self.fetch, verify=reject)
+            mirror_core.mirror(bucket, hashlib.sha256(self.feed).hexdigest(), fetch=self.fetch, verify=reject)
         self.assertEqual(bucket.puts, [])
+
+    def test_a_feed_lost_between_the_jobs_is_an_error(self):
+        # Without its SHA-256 any feed would do, the one from before as well.
+        feed = hashlib.sha256(self.feed).hexdigest()
+        credentials = {"R2_ACCOUNT_ID": "account", "R2_ACCESS_KEY_ID": "id", "R2_SECRET_ACCESS_KEY": "secret"}
+        with mock.patch.dict("os.environ", credentials), mock.patch.object(mirror_core, "mirror", return_value=([], [])) as mirror, \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            for args in ([], ["--feed", ""], ["--feed", feed[1:]]):
+                with self.subTest(args=args), mock.patch.object(sys, "argv", ["mirror_core.py", *args]), self.assertRaises(SystemExit):
+                    mirror_core.main()
+            mirror.assert_not_called()
+            with mock.patch.object(sys, "argv", ["mirror_core.py", "--feed", feed]):
+                self.assertEqual(mirror_core.main(), 0)
+            self.assertEqual(mirror.call_args.args[1], feed)
 
     def test_missing_credentials_skip_without_failing_the_release(self):
         output = io.StringIO()
         with mock.patch.dict("os.environ", {"R2_ACCOUNT_ID": "account", "R2_ACCESS_KEY_ID": "", "R2_SECRET_ACCESS_KEY": ""}), \
+                mock.patch.object(sys, "argv", ["mirror_core.py", "--feed", "0" * 64]), \
                 mock.patch.object(mirror_core, "mirror", side_effect=AssertionError("mirrored")), \
                 mock.patch("sys.stdout", output):
             self.assertEqual(mirror_core.main(), 0)
